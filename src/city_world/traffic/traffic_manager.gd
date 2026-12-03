@@ -186,6 +186,18 @@ var _river_cum: PackedFloat32Array = PackedFloat32Array()
 var _river_total_len: float = 0.0
 var _boat_mmi: MultiMeshInstance3D = null
 var _boat_mm: MultiMesh = null
+var _tmp_pos: Vector3 = Vector3.ZERO
+var _tmp_dir: Vector3 = Vector3.FORWARD
+var _upload_slots: PackedInt32Array = PackedInt32Array()
+
+
+static func clear_static_caches() -> void:
+	_cached_body_meshes.clear()
+	_cached_boat_mesh = null
+	_cached_light_mesh = null
+	_cached_signal_mesh = null
+	_cached_light_shader = null
+	_cached_signal_shader = null
 
 
 func setup(p_plan: CityPlan, _p_mats: MaterialLibrary) -> void:
@@ -668,9 +680,9 @@ func _spawn_vehicles() -> void:
 		existing_s.append(s_val)
 		lane_spawn_s[lid] = existing_s
 
-		var sample := _sample_lane(lane, s_val)
-		var pos: Vector3 = sample["pos"]
-		var fwd: Vector3 = sample["dir"]
+		_sample_lane_into(lane, s_val)
+		var pos: Vector3 = _tmp_pos
+		var fwd: Vector3 = _tmp_dir
 
 		var col: Color
 		match vtype:
@@ -1151,9 +1163,9 @@ func _simulate_vehicles(base_dt: float) -> void:
 			_v_lc_offset[i] = lerpf(_v_lc_offset[i], 0.0, clampf(dt * 6.0, 0.0, 1.0))
 		else:
 			var cur_lane := _road_graph.lanes[_v_lane_id[i]]
-			var sm := _sample_lane(cur_lane, _v_s[i])
-			var base_p: Vector3 = sm["pos"]
-			var fwd_d: Vector3 = sm["dir"]
+			_sample_lane_into(cur_lane, _v_s[i])
+			var base_p: Vector3 = _tmp_pos
+			var fwd_d: Vector3 = _tmp_dir
 			_v_dir[i] = fwd_d
 			var want_lat := _compute_parked_avoid_shift(base_p, fwd_d)
 			var lat := lerpf(_v_lat_shift[i], want_lat, clampf(dt * 6.0, 0.0, 1.0))
@@ -1256,9 +1268,9 @@ func _query_crosswalk_pedestrian_gap(cur_pos: Vector3, cur_dir: Vector3, half_le
 func _try_mobil_lane_change(idx: int, from_lane: RoadGraph.LaneSegment, to_lane: RoadGraph.LaneSegment) -> bool:
 	var frac := clampf(_v_s[idx] / maxf(1.0, from_lane.total_length), 0.05, 0.95)
 	var target_s := frac * to_lane.total_length
-	var sm := _sample_lane(to_lane, target_s)
-	var target_p: Vector3 = sm["pos"]
-	var fwd: Vector3 = sm["dir"]
+	_sample_lane_into(to_lane, target_s)
+	var target_p: Vector3 = _tmp_pos
+	var fwd: Vector3 = _tmp_dir
 
 	# Safety & politeness check against vehicles in target lane
 	var cx := int(floor(target_p.x / CELL_SIZE))
@@ -1361,12 +1373,14 @@ func _enter_junction(idx: int, from_lane: RoadGraph.LaneSegment, to_lane: RoadGr
 	_v_s[idx] = clampf(overflow, 0.0, arc_len * 0.95)
 
 
-func _sample_lane(lane: RoadGraph.LaneSegment, s: float) -> Dictionary:
+func _sample_lane_into(lane: RoadGraph.LaneSegment, s: float) -> void:
 	var pts := lane.points
 	var cum := lane.cum_lengths
 	var cnt := pts.size()
 	if cnt < 2 or cum.size() != cnt:
-		return {"pos": pts[0] if cnt > 0 else Vector3.ZERO, "dir": Vector3.FORWARD}
+		_tmp_pos = pts[0] if cnt > 0 else Vector3.ZERO
+		_tmp_dir = Vector3.FORWARD
+		return
 
 	var cs := clampf(s, 0.0, lane.total_length)
 	var lo := 0
@@ -1382,13 +1396,12 @@ func _sample_lane(lane: RoadGraph.LaneSegment, s: float) -> Dictionary:
 	var s1 := cum[lo + 1]
 	var seg_len := maxf(0.0001, s1 - s0)
 	var frac := clampf((cs - s0) / seg_len, 0.0, 1.0)
-	var p := pts[lo].lerp(pts[lo + 1], frac)
+	_tmp_pos = pts[lo].lerp(pts[lo + 1], frac)
 	var d := pts[lo + 1] - pts[lo]
 	if d.length_squared() < 0.00001:
-		d = Vector3.FORWARD
+		_tmp_dir = Vector3.FORWARD
 	else:
-		d = d.normalized()
-	return {"pos": p, "dir": d}
+		_tmp_dir = d.normalized()
 
 
 func _build_renderers() -> void:
@@ -1474,7 +1487,9 @@ func _build_renderers() -> void:
 func _upload_vehicle_multimeshes(cam_pos: Vector3) -> void:
 	var eff_vis := VIS_RANGE * vis_range_scale
 	var vis_r2 := eff_vis * eff_vis
-	var slots := [0, 0, 0, 0, 0, 0, 0, 0]
+	if _upload_slots.size() != VEH_TYPE_COUNT:
+		_upload_slots.resize(VEH_TYPE_COUNT)
+	_upload_slots.fill(0)
 	var light_slot := 0
 
 	for i in range(_veh_count):
@@ -1501,11 +1516,11 @@ func _upload_vehicle_multimeshes(cam_pos: Vector3) -> void:
 			basis = basis * Basis(Vector3.RIGHT, pitch) * Basis(Vector3.FORWARD, roll)
 
 		var t := _v_type[i]
-		var slot: int = slots[t]
+		var slot: int = _upload_slots[t]
 		if slot < _body_mms[t].instance_count:
 			_body_mms[t].set_instance_transform(slot, Transform3D(basis, pos))
 			_body_mms[t].set_instance_custom_data(slot, _v_color[i])
-			slots[t] = slot + 1
+			_upload_slots[t] = slot + 1
 
 		if light_slot < _lights_mm.instance_count:
 			var vw: float = TYPE_WIDTHS[t]
@@ -1519,7 +1534,7 @@ func _upload_vehicle_multimeshes(cam_pos: Vector3) -> void:
 			light_slot += 1
 
 	for t in range(VEH_TYPE_COUNT):
-		var cnt: int = slots[t]
+		var cnt: int = _upload_slots[t]
 		_body_mms[t].visible_instance_count = cnt
 		_body_mmis[t].visible = (cnt > 0)
 
@@ -1577,7 +1592,7 @@ func _simulate_river_boats(dt: float) -> void:
 		_boat_s[i] = fposmod(_boat_s[i] + float(_boat_dir[i]) * _boat_speed[i] * dt, _river_total_len)
 
 
-func _sample_river_pose(s: float) -> Dictionary:
+func _sample_river_pose_into(s: float) -> void:
 	var n := _river_pts.size()
 	var cs := clampf(s, 0.0, _river_total_len)
 	var lo := 0
@@ -1591,13 +1606,12 @@ func _sample_river_pose(s: float) -> Dictionary:
 	var s0 := _river_cum[lo]
 	var s1 := _river_cum[lo + 1]
 	var frac := clampf((cs - s0) / maxf(0.0001, s1 - s0), 0.0, 1.0)
-	var pos := _river_pts[lo].lerp(_river_pts[lo + 1], frac)
+	_tmp_pos = _river_pts[lo].lerp(_river_pts[lo + 1], frac)
 	var d := _river_pts[lo + 1] - _river_pts[lo]
 	if d.length_squared() < 0.0001:
-		d = Vector3(0.0, 0.0, 1.0)
+		_tmp_dir = Vector3(0.0, 0.0, 1.0)
 	else:
-		d = d.normalized()
-	return {"pos": pos, "dir": d}
+		_tmp_dir = d.normalized()
 
 
 func _upload_river_boats(cam_pos: Vector3) -> void:
@@ -1607,9 +1621,9 @@ func _upload_river_boats(cam_pos: Vector3) -> void:
 	var r2 := eff_br * eff_br
 	var slot := 0
 	for i in range(_boat_count):
-		var pose := _sample_river_pose(_boat_s[i])
-		var center: Vector3 = pose["pos"]
-		var tang: Vector3 = pose["dir"]
+		_sample_river_pose_into(_boat_s[i])
+		var center: Vector3 = _tmp_pos
+		var tang: Vector3 = _tmp_dir
 		var right := Vector3.UP.cross(tang).normalized()
 		var wpos := center + right * _boat_lat[i]
 		var dx := wpos.x - cam_pos.x

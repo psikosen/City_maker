@@ -37,6 +37,10 @@ static func get_flora_bundle(kind: String, species: String, variant: int) -> Dic
 	return bundle
 
 
+static func clear_cache() -> void:
+	_cache.clear()
+
+
 static func _generate_bush_bundle(species: String, rng: RandomNumberGenerator) -> Dictionary:
 	var bark_st := SurfaceTool.new()
 	bark_st.begin(Mesh.PRIMITIVE_TRIANGLES)

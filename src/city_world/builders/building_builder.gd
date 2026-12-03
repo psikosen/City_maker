@@ -4,7 +4,79 @@ extends RefCounted
 ## Builds physical collision shapes, visual architecture, interior entry vestibules,
 ## roofs/solar arrays, and interactive doors from an authoritative BuildingBlueprint.
 
-static func build_building(bp: BuildingBlueprint, mats: MaterialLibrary) -> Dictionary:
+static func create_chunk_batch() -> Dictionary:
+	return {}
+
+
+static func commit_chunk_batch(chunk_node: Node3D, batch: Dictionary) -> void:
+	for k in batch.keys():
+		var entry: Dictionary = batch[k]
+		var st: SurfaceTool = entry["st"]
+		var mi := _commit(
+			st,
+			String(entry["name"]),
+			entry["mat"] as Material,
+			chunk_node,
+			bool(entry["shadows"]),
+			float(entry["vis_end"]),
+			float(entry["vis_margin"])
+		)
+		if mi != null and bool(entry.get("layer_2", false)):
+			mi.set_layer_mask_value(2, true)
+
+
+static func _commit_shared(
+	st: SurfaceTool,
+	batch_key: String,
+	node_name: String,
+	mat: Material,
+	fallback_parent: Node3D,
+	bld_xform: Transform3D,
+	chunk_batch: Dictionary,
+	use_batch: bool,
+	cast_shadows: bool = true,
+	vis_end: float = 0.0,
+	vis_margin: float = 20.0,
+	layer_2: bool = false
+) -> void:
+	var mesh := st.commit()
+	if mesh == null or mesh.get_surface_count() == 0:
+		return
+	if not use_batch:
+		var mi := MeshInstance3D.new()
+		mi.name = node_name
+		mi.mesh = mesh
+		mi.material_override = mat
+		if not cast_shadows:
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if vis_end > 0.0:
+			mi.visibility_range_end = vis_end
+			mi.visibility_range_end_margin = vis_margin
+			mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		if layer_2:
+			mi.set_layer_mask_value(2, true)
+		fallback_parent.add_child(mi)
+		return
+	var entry: Dictionary
+	if chunk_batch.has(batch_key):
+		entry = chunk_batch[batch_key]
+	else:
+		var bst := SurfaceTool.new()
+		bst.begin(Mesh.PRIMITIVE_TRIANGLES)
+		entry = {
+			"st": bst,
+			"name": node_name,
+			"mat": mat,
+			"shadows": cast_shadows,
+			"vis_end": vis_end,
+			"vis_margin": vis_margin,
+			"layer_2": layer_2,
+		}
+		chunk_batch[batch_key] = entry
+	(entry["st"] as SurfaceTool).append_from(mesh, 0, bld_xform)
+
+
+static func build_building(bp: BuildingBlueprint, mats: MaterialLibrary, chunk_batch: Dictionary = {}, use_chunk_batch: bool = false) -> Dictionary:
 	var root := Node3D.new()
 	root.name = bp.id
 	root.position = Vector3(bp.center.x, bp.base_y, bp.center.y)
@@ -117,9 +189,8 @@ static func build_building(bp: BuildingBlueprint, mats: MaterialLibrary) -> Dict
 	# Tall towers (>=6 floors) stay visible out to 1050m to preserve a dramatic full-city skyline silhouette!
 	var skyline_vis := 1050.0 if bp.floors >= 6 else 620.0
 	var glass_vis := 720.0 if bp.floors >= 6 else 310.0
-	var found_mi := _commit(foundation_st, "FoundationMesh", mats.foundation_mat, root, false, 560.0, 40.0)
-	if found_mi != null:
-		found_mi.set_layer_mask_value(2, true)
+	var bld_xform := Transform3D(Basis(Vector3.UP, bp.yaw), Vector3(bp.center.x, bp.base_y, bp.center.y))
+	_commit_shared(foundation_st, "foundation", "FoundationMesh", mats.foundation_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 560.0, 40.0, true)
 	var walls_mi := _commit(wall_st, "WallsMesh", wall_mat, ext_root, true, skyline_vis, 65.0)
 	if walls_mi != null:
 		walls_mi.set_instance_shader_parameter("wall_color", bp.wall_color)
@@ -127,8 +198,12 @@ static func build_building(bp: BuildingBlueprint, mats: MaterialLibrary) -> Dict
 	if roof_walls_mi != null:
 		roof_walls_mi.set_instance_shader_parameter("wall_color", bp.wall_color)
 	_commit(vest_wall_st, "VestibuleWallsMesh", mats.vestibule_wall_mat, ext_root, false, 95.0, 14.0)
-	_commit(vest_floor_st, "VestibuleFloorMesh", mats.vestibule_floor_mat, root, false, 95.0, 14.0)
-	_commit(roof_st, "RoofMesh", mats.roof_shingle_mat if bp.roof_type == "gable" or bp.roof_type == "hip" else mats.roof_membrane_mat, root, true, skyline_vis, 65.0)
+	_commit_shared(vest_floor_st, "vest_floor", "VestibuleFloorMesh", mats.vestibule_floor_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 95.0, 14.0)
+	var is_shingle_roof := (bp.roof_type == "gable" or bp.roof_type == "hip")
+	var roof_mat: Material = mats.roof_shingle_mat if is_shingle_roof else mats.roof_membrane_mat
+	var roof_bkey := "roof_shingle" if is_shingle_roof else ("roof_skyline" if bp.floors >= 6 else "roof_flat")
+	var roof_bname := "RoofShingleMesh" if is_shingle_roof else ("RoofSkylineMesh" if bp.floors >= 6 else "RoofMesh")
+	_commit_shared(roof_st, roof_bkey, roof_bname, roof_mat, root, bld_xform, chunk_batch, use_chunk_batch, true, skyline_vis, 65.0)
 	var trim_mi := _commit(trim_st, "TrimMesh", trim_mat, root, false, 300.0, 28.0)
 	if trim_mi != null:
 		trim_mi.set_instance_shader_parameter("wall_color", bp.trim_color)
@@ -138,22 +213,22 @@ static func build_building(bp: BuildingBlueprint, mats: MaterialLibrary) -> Dict
 	_commit(glass_dark_st, "GlassDarkMesh", mats.glass_dark_mat, ext_root, false, glass_vis, 34.0)
 	_commit(glass_warm_st, "GlassWarmMesh", mats.glass_warm_mat, ext_root, false, glass_vis, 34.0)
 	_commit(detail_sts["stained_glass"], "StainedGlassMesh", mats.stained_glass_mat, ext_root, false, 320.0, 28.0)
-	_commit(solar_st, "SolarPanelsMesh", mats.solar_panel_mat, root, false, 300.0, 28.0)
-	_commit(detail_sts["dark_metal"], "DetailDarkMetalMesh", mats.dark_metal_mat, root, false, 360.0, 32.0)
-	_commit(detail_sts["light_metal"], "DetailLightMetalMesh", mats.light_metal_mat, root, false, 320.0, 28.0)
-	_commit(detail_sts["balcony_glass"], "BalconyGlassMesh", mats.clear_glass_mat, root, false, 400.0, 28.0)
-	_commit(detail_sts["limestone"], "LimestoneArchitecturalMesh", mats.limestone_mat, root, true, 420.0, 36.0)
-	_commit(detail_sts["gold"], "GoldFinialMesh", mats.gold_metal_mat, root, false, 480.0, 36.0)
-	_commit(detail_sts["police_blue"], "PoliceBlueMesh", mats.police_blue_mat, root, false, 360.0, 32.0)
-	_commit(detail_sts["emergency_red"], "EmergencyRedMesh", mats.emergency_red_mat, root, false, 360.0, 32.0)
-	_commit(detail_sts["cedar"], "RooftopCedarMesh", mats.wood_cedar_mat, root, true, 480.0, 34.0)
-	_commit(detail_sts["medical_teal"], "MedicalTealMesh", mats.medical_teal_mat, root, false, 320.0, 28.0)
+	_commit_shared(solar_st, "solar", "SolarPanelsMesh", mats.solar_panel_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 300.0, 28.0)
+	_commit_shared(detail_sts["dark_metal"], "dark_metal", "DetailDarkMetalMesh", mats.dark_metal_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 360.0, 32.0)
+	_commit_shared(detail_sts["light_metal"], "light_metal", "DetailLightMetalMesh", mats.light_metal_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 320.0, 28.0)
+	_commit_shared(detail_sts["balcony_glass"], "balcony_glass", "BalconyGlassMesh", mats.clear_glass_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 400.0, 28.0)
+	_commit_shared(detail_sts["limestone"], "limestone", "LimestoneArchitecturalMesh", mats.limestone_mat, root, bld_xform, chunk_batch, use_chunk_batch, true, 420.0, 36.0)
+	_commit_shared(detail_sts["gold"], "gold", "GoldFinialMesh", mats.gold_metal_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 480.0, 36.0)
+	_commit_shared(detail_sts["police_blue"], "police_blue", "PoliceBlueMesh", mats.police_blue_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 360.0, 32.0)
+	_commit_shared(detail_sts["emergency_red"], "emergency_red", "EmergencyRedMesh", mats.emergency_red_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 360.0, 32.0)
+	_commit_shared(detail_sts["cedar"], "cedar", "RooftopCedarMesh", mats.wood_cedar_mat, root, bld_xform, chunk_batch, use_chunk_batch, true, 480.0, 34.0)
+	_commit_shared(detail_sts["medical_teal"], "medical_teal", "MedicalTealMesh", mats.medical_teal_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 320.0, 28.0)
 	_commit(detail_sts["accent"], "DetailAccentMesh", accent_mat, root, false, 360.0, 26.0)
 	_commit(detail_sts["accent_glow"], "SignAccentGlowMesh", mats.get_accent_material(bp.accent_color, true), root, false, 360.0, 32.0)
-	_commit(detail_sts["beacon"], "AviationBeaconsMesh", mats.aviation_beacon_mat, root, false, 520.0, 40.0)
-	_commit(detail_sts["asphalt"], "HelipadDeckMesh", mats.asphalt_mat, root, false, 420.0, 36.0)
-	_commit(detail_sts["yellow_mark"], "HelipadMarkingsMesh", mats.marking_yellow_mat, root, false, 360.0, 32.0)
-	_commit(detail_sts["amber_sig"], "HelipadLightsMesh", mats.signal_amber_mat, root, false, 360.0, 32.0)
+	_commit_shared(detail_sts["beacon"], "beacon", "AviationBeaconsMesh", mats.aviation_beacon_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 520.0, 40.0)
+	_commit_shared(detail_sts["asphalt"], "helipad_deck", "HelipadDeckMesh", mats.asphalt_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 420.0, 36.0)
+	_commit_shared(detail_sts["yellow_mark"], "helipad_mark", "HelipadMarkingsMesh", mats.marking_yellow_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 360.0, 32.0)
+	_commit_shared(detail_sts["amber_sig"], "helipad_lights", "HelipadLightsMesh", mats.signal_amber_mat, root, bld_xform, chunk_batch, use_chunk_batch, false, 360.0, 32.0)
 
 	root.set_meta("wall_mat", wall_mat)
 	root.set_meta("trim_mat", trim_mat)

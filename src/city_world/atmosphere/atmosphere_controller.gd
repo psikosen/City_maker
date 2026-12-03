@@ -11,11 +11,13 @@ const RAIN_STREAK_SHADER_PATH := "res://src/city_world/shaders/rain_streak.gdsha
 const RAIN_SPLASH_SHADER_PATH := "res://src/city_world/shaders/rain_splash.gdshader"
 const SNOW_PARTICLE_SHADER_PATH := "res://src/city_world/shaders/snow_particles.gdshader"
 const SNOW_FLAKE_SHADER_PATH := "res://src/city_world/shaders/snow_flake.gdshader"
+const LIGHTNING_SHADER_PATH := "res://src/city_world/shaders/lightning_bolt.gdshader"
 
 const STREETLIGHT_POOL_SIZE := 18
 const RAIN_PARTICLE_COUNT := 2600
-const SNOW_PARTICLE_COUNT := 2400
+const SNOW_PARTICLE_COUNT := 4200
 const SPLASH_COUNT := 220
+const LIGHTNING_BOLT_HEIGHT := 460.0
 
 const TIME_PRESETS: Array[Dictionary] = [
 	{"name": "Morning", "hour": 10.5},
@@ -76,6 +78,9 @@ var city_world: CityWorld = null
 var camera_target: Node3D = null
 
 var _sky_mat: ShaderMaterial = null
+var _cloud_weather_tex: ImageTexture = null
+var _cloud_shape_tex: ImageTexture3D = null
+var _cloud_detail_tex: ImageTexture3D = null
 var _rain_particles: GPUParticles3D = null
 var _rain_process_mat: ShaderMaterial = null
 var _snow_particles: GPUParticles3D = null
@@ -122,8 +127,14 @@ var _lamp_grid: Dictionary = {} # Vector2i -> Array[Vector3]
 var _lamp_grid_hash: String = ""
 
 var _elapsed: float = 0.0
-var _lightning_countdown: float = 4.2
+var _lightning_countdown: float = 1.8
 var _lightning_env: float = 0.0
+var _lightning_peak: float = 0.0
+var _lightning_age: float = 99.0
+var _lightning_seed: float = 1.37
+var _lightning_mi: MeshInstance3D = null
+var _lightning_mat: ShaderMaterial = null
+var _lightning_omni: OmniLight3D = null
 var _rng: RandomNumberGenerator = RandomNumberGenerator.new()
 var _bp_grid: Dictionary = {}
 var _bp_grid_hash: String = ""
@@ -134,6 +145,45 @@ func _ready() -> void:
 	_rng.seed = 202803
 	if world_env != null and sun_light != null:
 		setup(world_env, sun_light, city_world, camera_target)
+
+
+func _exit_tree() -> void:
+	if _probe_root != null and is_instance_valid(_probe_root):
+		if _probe_root.get_parent() != null:
+			_probe_root.get_parent().remove_child(_probe_root)
+		_probe_root.free()
+	_probe_root = null
+	_probes.clear()
+	_probe_dirty_queue.clear()
+	for child_node in [_rain_particles, _snow_particles, _splash_mmi, _lamp_pool, _underwater_layer, _lightning_mi, _lightning_omni]:
+		if child_node != null and is_instance_valid(child_node):
+			if child_node.get_parent() != null:
+				child_node.get_parent().remove_child(child_node)
+			child_node.free()
+	_rain_particles = null
+	_snow_particles = null
+	_splash_mmi = null
+	_lamp_pool = null
+	_lamp_spots.clear()
+	_underwater_layer = null
+	_underwater_rect = null
+	_lightning_mi = null
+	_lightning_omni = null
+	_lightning_mat = null
+	if world_env != null and is_instance_valid(world_env) and world_env.environment != null:
+		if world_env.environment.sky != null and world_env.environment.sky.sky_material == _sky_mat:
+			world_env.environment.sky.sky_material = null
+	if _sky_mat != null:
+		_sky_mat.set_shader_parameter("cloud_weather_tex", null)
+		_sky_mat.set_shader_parameter("cloud_shape_tex", null)
+		_sky_mat.set_shader_parameter("cloud_detail_tex", null)
+	_sky_mat = null
+	_cloud_weather_tex = null
+	_cloud_shape_tex = null
+	_cloud_detail_tex = null
+	_underwater_mat = null
+	_rain_process_mat = null
+	_snow_process_mat = null
 
 
 func setup(p_world_env: WorldEnvironment, p_sun: DirectionalLight3D, p_city_world: CityWorld = null, p_target: Node3D = null) -> void:
@@ -149,6 +199,7 @@ func setup(p_world_env: WorldEnvironment, p_sun: DirectionalLight3D, p_city_worl
 	_build_rain_system()
 	_build_snow_system()
 	_build_splash_system()
+	_build_lightning_system()
 	_build_underwater_overlay()
 	if city_world != null and not city_world.city_rebuilt.is_connected(_on_city_rebuilt_probes):
 		city_world.city_rebuilt.connect(_on_city_rebuilt_probes)
@@ -252,7 +303,14 @@ func set_weather(preset: String, immediate: bool = false) -> void:
 			weather_puddles = 0.0
 		weather_lightning = 0.0
 		_lightning_env = 0.0
+		_lightning_peak = 0.0
+		_lightning_age = 99.0
+		if key == "thunderstorm":
+			_lightning_countdown = 1.2
+		_apply_lightning_visuals()
 		_splash_snap_pending = true
+	elif key == "thunderstorm":
+		_lightning_countdown = minf(_lightning_countdown, 1.4)
 	if world_env != null:
 		step_simulation(0.0)
 
@@ -286,8 +344,11 @@ func toggle_paused() -> bool:
 
 
 func trigger_lightning(strength: float = 1.0) -> void:
-	_lightning_env = clampf(strength, 0.2, 1.35)
-	weather_lightning = _lightning_env
+	_lightning_peak = clampf(strength, 0.2, 1.35)
+	_lightning_age = 0.0
+	_place_lightning_strike()
+	_apply_lightning_visuals()
+	_update_celestial_lighting()
 	_sync_shader_globals()
 
 
@@ -418,6 +479,12 @@ func _configure_environment() -> void:
 	if sky_shader != null:
 		_sky_mat = ShaderMaterial.new()
 		_sky_mat.shader = sky_shader
+		_ensure_cloud_noise_textures()
+		_sky_mat.set_shader_parameter("cloud_weather_tex", _cloud_weather_tex)
+		_sky_mat.set_shader_parameter("cloud_shape_tex", _cloud_shape_tex)
+		_sky_mat.set_shader_parameter("cloud_detail_tex", _cloud_detail_tex)
+		_sky_mat.set_shader_parameter("cloud_tex_ready", _cloud_shape_tex != null and _cloud_detail_tex != null)
+		_sky_mat.set_shader_parameter("cloud_quality_steps", 22)
 		env.sky.sky_material = _sky_mat
 
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
@@ -461,6 +528,56 @@ func _configure_environment() -> void:
 	cam_attr.auto_exposure_speed = 2.0
 	cam_attr.auto_exposure_min_sensitivity = 85.0
 	cam_attr.auto_exposure_max_sensitivity = 220.0
+
+
+func _ensure_cloud_noise_textures() -> void:
+	if _cloud_weather_tex == null:
+		var fn_w := FastNoiseLite.new()
+		fn_w.seed = 202811
+		fn_w.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+		fn_w.fractal_type = FastNoiseLite.FRACTAL_FBM
+		fn_w.fractal_octaves = 4
+		fn_w.fractal_lacunarity = 2.05
+		fn_w.fractal_gain = 0.52
+		fn_w.frequency = 0.022
+		var w_img := fn_w.get_seamless_image(128, 128, false, false, 0.15, true)
+		if w_img != null:
+			w_img.generate_mipmaps()
+			_cloud_weather_tex = ImageTexture.create_from_image(w_img)
+
+	if _cloud_shape_tex == null:
+		var fn_s := FastNoiseLite.new()
+		fn_s.seed = 202817
+		fn_s.noise_type = FastNoiseLite.TYPE_CELLULAR
+		fn_s.cellular_distance_function = FastNoiseLite.DISTANCE_EUCLIDEAN
+		fn_s.cellular_return_type = FastNoiseLite.RETURN_DISTANCE
+		fn_s.fractal_type = FastNoiseLite.FRACTAL_FBM
+		fn_s.fractal_octaves = 3
+		fn_s.fractal_lacunarity = 2.0
+		fn_s.fractal_gain = 0.52
+		fn_s.frequency = 0.075
+		var s_slices := fn_s.get_seamless_image_3d(48, 48, 48, true, 0.15, true)
+		if not s_slices.is_empty():
+			var stex := ImageTexture3D.new()
+			if stex.create(s_slices[0].get_format(), 48, 48, 48, false, s_slices) == OK:
+				_cloud_shape_tex = stex
+
+	if _cloud_detail_tex == null:
+		var fn_d := FastNoiseLite.new()
+		fn_d.seed = 202829
+		fn_d.noise_type = FastNoiseLite.TYPE_CELLULAR
+		fn_d.cellular_distance_function = FastNoiseLite.DISTANCE_EUCLIDEAN
+		fn_d.cellular_return_type = FastNoiseLite.RETURN_DISTANCE
+		fn_d.fractal_type = FastNoiseLite.FRACTAL_FBM
+		fn_d.fractal_octaves = 3
+		fn_d.fractal_lacunarity = 2.1
+		fn_d.fractal_gain = 0.54
+		fn_d.frequency = 0.135
+		var d_slices := fn_d.get_seamless_image_3d(32, 32, 32, true, 0.15, true)
+		if not d_slices.is_empty():
+			var dtex := ImageTexture3D.new()
+			if dtex.create(d_slices[0].get_format(), 32, 32, 32, false, d_slices) == OK:
+				_cloud_detail_tex = dtex
 
 
 func _configure_celestial_lights() -> void:
@@ -627,6 +744,281 @@ func _build_splash_system() -> void:
 		_splash_offsets[i] = Vector2(cos(a) * r, sin(a) * r)
 
 
+func _build_lightning_system() -> void:
+	if _lightning_mi != null:
+		return
+	var l_shader := load(LIGHTNING_SHADER_PATH) as Shader
+	if l_shader == null:
+		return
+
+	_lightning_mat = ShaderMaterial.new()
+	_lightning_mat.shader = l_shader
+
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+
+	# 1. Main 3D zig-zag plasma trunk (from cloud deck y = LIGHTNING_BOLT_HEIGHT down to impact y = 0)
+	var bolt_rng := RandomNumberGenerator.new()
+	bolt_rng.seed = 202843
+	var trunk_segs := 32
+	var trunk_pts := PackedVector3Array()
+	trunk_pts.resize(trunk_segs + 1)
+	var wander := Vector2.ZERO
+	for i in range(trunk_segs + 1):
+		var t := float(i) / float(trunk_segs)
+		var env_pin := sin(t * PI)
+		if i > 0 and i < trunk_segs:
+			wander += Vector2(bolt_rng.randf_range(-6.8, 6.8), bolt_rng.randf_range(-6.8, 6.8))
+			wander = wander.limit_length(17.5)
+		trunk_pts[i] = Vector3(wander.x * env_pin, LIGHTNING_BOLT_HEIGHT * (1.0 - t), wander.y * env_pin)
+	_append_crossed_bolt_ribbon(st, trunk_pts, 15.0, 11.5, 0.0, 1.0, 0.11)
+
+	# 2. Six forked 3D secondary & tertiary branches splitting off trunk nodes
+	var fork_specs: Array[Dictionary] = [
+		{"idx": 6, "dir": Vector2(0.88, 0.46), "reach": 86.0, "drop": 152.0, "w": 0.72, "seed": 0.23},
+		{"idx": 10, "dir": Vector2(-0.92, 0.38), "reach": 94.0, "drop": 168.0, "w": 0.76, "seed": 0.41},
+		{"idx": 14, "dir": Vector2(0.42, -0.90), "reach": 74.0, "drop": 138.0, "w": 0.66, "seed": 0.59},
+		{"idx": 18, "dir": Vector2(-0.68, -0.73), "reach": 68.0, "drop": 124.0, "w": 0.62, "seed": 0.73},
+		{"idx": 22, "dir": Vector2(0.82, -0.57), "reach": 54.0, "drop": 96.0, "w": 0.56, "seed": 0.87},
+		{"idx": 11, "dir": Vector2(-0.55, 0.83), "reach": 58.0, "drop": 108.0, "w": 0.50, "seed": 0.94},
+	]
+	for spec in fork_specs:
+		var root_pt: Vector3 = trunk_pts[int(spec["idx"])]
+		var fdir: Vector2 = (spec["dir"] as Vector2).normalized()
+		var reach: float = float(spec["reach"])
+		var drop: float = float(spec["drop"])
+		var f_segs := 10
+		var f_pts := PackedVector3Array()
+		f_pts.resize(f_segs + 1)
+		var f_jitter := Vector2.ZERO
+		for fi in range(f_segs + 1):
+			var ft := float(fi) / float(f_segs)
+			if fi > 0:
+				f_jitter += Vector2(bolt_rng.randf_range(-4.2, 4.2), bolt_rng.randf_range(-4.2, 4.2))
+				f_jitter = f_jitter.limit_length(10.0)
+			var lat := fdir * (reach * pow(ft, 0.88)) + f_jitter * sin(ft * PI)
+			var fy := maxf(4.0, root_pt.y - drop * ft)
+			f_pts[fi] = Vector3(root_pt.x + lat.x, fy, root_pt.z + lat.y)
+		_append_crossed_bolt_ribbon(st, f_pts, 10.5, 5.2, 0.5, float(spec["w"]), float(spec["seed"]))
+
+	# 3. Camera-billboarded cloud-exit corona flare & skyscraper/ground impact spark flare
+	_append_flare_quad(st, LIGHTNING_BOLT_HEIGHT - 6.0, 68.0, 0.0, 0.92, 0.17)
+	_append_flare_quad(st, 2.4, 24.0, 1.0, 1.00, 0.63)
+
+	var bolt_mesh := st.commit()
+
+	_lightning_mi = MeshInstance3D.new()
+	_lightning_mi.name = "CityLightningBolt3D"
+	_lightning_mi.mesh = bolt_mesh
+	_lightning_mi.material_override = _lightning_mat
+	_lightning_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_lightning_mi.extra_cull_margin = 2600.0
+	_lightning_mi.visible = false
+	add_child(_lightning_mi)
+
+	_lightning_omni = OmniLight3D.new()
+	_lightning_omni.name = "CityLightningStrikeLight"
+	_lightning_omni.shadow_enabled = false
+	_lightning_omni.light_color = Color(0.66, 0.80, 1.0)
+	_lightning_omni.omni_range = 480.0
+	_lightning_omni.omni_attenuation = 1.15
+	_lightning_omni.light_energy = 0.0
+	_lightning_omni.visible = false
+	add_child(_lightning_omni)
+
+
+func _append_crossed_bolt_ribbon(
+	st: SurfaceTool,
+	pts: PackedVector3Array,
+	half_w_start: float,
+	half_w_end: float,
+	part_type: float,
+	width_weight: float,
+	branch_seed: float
+) -> void:
+	var n := pts.size()
+	if n < 2:
+		return
+	var plane_axes: Array[Vector3] = [Vector3(1.0, 0.0, 0.0), Vector3(0.0, 0.0, 1.0)]
+	for axis in plane_axes:
+		for i in range(n - 1):
+			var p0 := pts[i]
+			var p1 := pts[i + 1]
+			var t0 := float(i) / float(n - 1)
+			var t1 := float(i + 1) / float(n - 1)
+			var seg_dir := (p1 - p0).normalized()
+			var side := seg_dir.cross(axis)
+			if side.length_squared() < 0.001:
+				side = seg_dir.cross(Vector3(0.707, 0.0, 0.707))
+			side = side.normalized()
+			var hw0 := lerpf(half_w_start, half_w_end, t0)
+			var hw1 := lerpf(half_w_start, half_w_end, t1)
+			var v00 := p0 - side * hw0
+			var v10 := p0 + side * hw0
+			var v01 := p1 - side * hw1
+			var v11 := p1 + side * hw1
+			var nrm := side.cross(seg_dir).normalized()
+			var c0 := Color(part_type, t0, width_weight, branch_seed)
+			var c1 := Color(part_type, t1, width_weight, branch_seed)
+			var uv2_zero := Vector2.ZERO
+
+			st.set_normal(nrm)
+			st.set_uv2(uv2_zero)
+			st.set_color(c0)
+			st.set_uv(Vector2(0.0, t0))
+			st.add_vertex(v00)
+			st.set_color(c0)
+			st.set_uv(Vector2(1.0, t0))
+			st.add_vertex(v10)
+			st.set_color(c1)
+			st.set_uv(Vector2(1.0, t1))
+			st.add_vertex(v11)
+
+			st.set_color(c0)
+			st.set_uv(Vector2(0.0, t0))
+			st.add_vertex(v00)
+			st.set_color(c1)
+			st.set_uv(Vector2(1.0, t1))
+			st.add_vertex(v11)
+			st.set_color(c1)
+			st.set_uv(Vector2(0.0, t1))
+			st.add_vertex(v01)
+
+
+func _append_flare_quad(st: SurfaceTool, local_y: float, radius: float, is_impact: float, weight: float, seed_val: float) -> void:
+	var c := Color(1.0, is_impact, weight, seed_val)
+	var uv2 := Vector2(radius, local_y)
+	var nrm := Vector3(0.0, 0.0, 1.0)
+	var p00 := Vector3(-radius, local_y - radius, 0.0)
+	var p10 := Vector3(radius, local_y - radius, 0.0)
+	var p11 := Vector3(radius, local_y + radius, 0.0)
+	var p01 := Vector3(-radius, local_y + radius, 0.0)
+
+	st.set_normal(nrm)
+	st.set_color(c)
+	st.set_uv2(uv2)
+	st.set_uv(Vector2(0.0, 0.0))
+	st.add_vertex(p00)
+	st.set_uv(Vector2(1.0, 0.0))
+	st.add_vertex(p10)
+	st.set_uv(Vector2(1.0, 1.0))
+	st.add_vertex(p11)
+
+	st.set_uv(Vector2(0.0, 0.0))
+	st.add_vertex(p00)
+	st.set_uv(Vector2(1.0, 1.0))
+	st.add_vertex(p11)
+	st.set_uv(Vector2(0.0, 1.0))
+	st.add_vertex(p01)
+
+
+func _resolve_viewer_forward_xz() -> Vector2:
+	var cam := get_viewport().get_camera_3d() if get_viewport() != null else null
+	if cam != null:
+		var fwd := -cam.global_transform.basis.z
+		var f2 := Vector2(fwd.x, fwd.z)
+		if f2.length_squared() > 0.001:
+			return f2.normalized()
+	if camera_target != null and is_instance_valid(camera_target):
+		var tfwd := -camera_target.global_transform.basis.z
+		var tf2 := Vector2(tfwd.x, tfwd.z)
+		if tf2.length_squared() > 0.001:
+			return tf2.normalized()
+	return Vector2(0.0, -1.0)
+
+
+func _place_lightning_strike() -> void:
+	var cam_pos := _resolve_viewer_position()
+	var fwd_xz := _resolve_viewer_forward_xz()
+	var spread_ang := _rng.randf_range(-0.48, 0.48)
+	var base_ang := atan2(fwd_xz.y, fwd_xz.x) + spread_ang
+	var min_d := 240.0 if cam_pos.y > 140.0 else 165.0
+	var max_d := 430.0 if cam_pos.y > 140.0 else 360.0
+	var dist := _rng.randf_range(min_d, max_d)
+	var tx := cam_pos.x + cos(base_ang) * dist
+	var tz := cam_pos.z + sin(base_ang) * dist
+	var ty := 2.0
+
+	if city_world != null and city_world.plan != null:
+		var ws := city_world.plan.config.world_size
+		if city_world.plan.terrain != null:
+			ty = city_world.plan.terrain.water_level
+			if tx >= 0.0 and tx <= ws and tz >= 0.0 and tz <= ws:
+				ty = maxf(ty, city_world.plan.terrain.sample_height(tx, tz))
+		# Lightning rod attraction: snap onto the tallest nearby skyscraper roof/spire when over land!
+		if tx >= -80.0 and tx <= ws + 80.0 and tz >= -80.0 and tz <= ws + 80.0:
+			var best_roof_y := ty
+			var best_bp: BuildingBlueprint = null
+			for oz in range(-2, 3):
+				for ox in range(-2, 3):
+					for bp_v in _get_nearby_blueprints(Vector3(tx + float(ox) * _BP_CELL_SIZE, ty, tz + float(oz) * _BP_CELL_SIZE)):
+						var bp: BuildingBlueprint = bp_v
+						var d2 := (bp.center.x - tx) * (bp.center.x - tx) + (bp.center.y - tz) * (bp.center.y - tz)
+						if d2 < 12100.0: # within 110m
+							var ry: float = bp.base_y + bp.get_total_wall_height()
+							if ry > best_roof_y + 8.0:
+								best_roof_y = ry
+								best_bp = bp
+			if best_bp != null:
+				tx = best_bp.center.x
+				tz = best_bp.center.y
+				ty = best_roof_y
+
+	_lightning_seed = fposmod(_lightning_seed + _rng.randf_range(1.73, 5.41), 97.0)
+	var strike_pos := Vector3(tx, ty, tz)
+	if _lightning_mi != null:
+		_lightning_mi.global_position = strike_pos
+		_lightning_mi.rotation = Vector3(0.0, _rng.randf() * TAU, 0.0)
+	if _lightning_omni != null:
+		_lightning_omni.global_position = strike_pos + Vector3(0.0, 78.0, 0.0)
+	if _sky_mat != null:
+		var cloud_top_vec := (strike_pos + Vector3(0.0, LIGHTNING_BOLT_HEIGHT * 0.92, 0.0) - cam_pos).normalized()
+		if cloud_top_vec.y < 0.08:
+			cloud_top_vec = Vector3(cloud_top_vec.x, 0.28, cloud_top_vec.z).normalized()
+		_sky_mat.set_shader_parameter("lightning_cloud_dir", cloud_top_vec)
+
+
+func _apply_lightning_visuals() -> void:
+	if _lightning_peak <= 0.005 or _lightning_age >= 0.36:
+		_lightning_env = 0.0
+		weather_lightning = 0.0
+		if _lightning_mi != null:
+			_lightning_mi.visible = false
+		if _lightning_omni != null:
+			_lightning_omni.visible = false
+			_lightning_omni.light_energy = 0.0
+		return
+
+	# 3-pulse stepped-leader + dart-leader return stroke envelope (decays cleanly < 0.03 by 0.35s)
+	var a := _lightning_age
+	var pulse := 0.0
+	if a <= 0.0:
+		pulse = 1.0
+	elif a < 0.065:
+		pulse = lerpf(1.0, 0.38, a / 0.065)
+	elif a < 0.115:
+		pulse = 0.38 + 0.54 * sin((a - 0.065) / 0.050 * PI)
+	elif a < 0.185:
+		pulse = 0.26 + 0.38 * sin((a - 0.115) / 0.070 * PI)
+	else:
+		pulse = 0.26 * exp(-(a - 0.185) * 14.0)
+
+	_lightning_env = _lightning_peak * pulse
+	weather_lightning = _lightning_env
+
+	var active := _lightning_env > 0.015 and not is_camera_underwater
+	if _lightning_mi != null:
+		_lightning_mi.visible = active
+		if active and _lightning_mat != null:
+			var prog := 1.0 if a <= 0.0 else clampf(0.32 + a / 0.036, 0.32, 1.0)
+			_lightning_mat.set_shader_parameter("strike_progress", prog)
+			_lightning_mat.set_shader_parameter("strike_intensity", _lightning_env * 1.25)
+			_lightning_mat.set_shader_parameter("strike_seed", _lightning_seed)
+	if _lightning_omni != null:
+		_lightning_omni.visible = active
+		_lightning_omni.light_energy = (_lightning_env * 18.0) if active else 0.0
+
+
 func _update_weather(delta: float) -> void:
 	var cfg: Dictionary = WEATHER_PARAMS.get(weather_preset, WEATHER_PARAMS["partly_cloudy"])
 	var target_cloud := float(cfg["cloud"])
@@ -648,13 +1040,13 @@ func _update_weather(delta: float) -> void:
 		var is_sleet := (weather_rain > 0.08 and weather_snow > 0.08)
 		if weather_snow > 0.08:
 			var max_pile := 0.45 if is_sleet else 1.0
-			var pile_rate := 0.045 if is_sleet else 0.095
+			var pile_rate := 0.068 if is_sleet else 0.18
 			weather_snow_depth = minf(max_pile, weather_snow_depth + delta * pile_rate * weather_snow)
 			var target_slush := 0.80 if is_sleet else 0.10
 			weather_slush = lerpf(weather_slush, target_slush, clampf(delta * 0.45, 0.0, 1.0))
 		elif weather_snow_depth > 0.005:
 			# Thawing snow melts into slush, wet glistening roads, and meltwater puddles!
-			var melt_rate := 0.055 + 0.085 * weather_rain + 0.035 * maxf(0.0, sun_elevation)
+			var melt_rate := 0.062 + 0.085 * weather_rain + 0.035 * maxf(0.0, sun_elevation)
 			var melted := minf(weather_snow_depth, delta * melt_rate)
 			weather_snow_depth = maxf(0.0, weather_snow_depth - melted)
 			weather_slush = lerpf(weather_slush, clampf(weather_snow_depth * 1.6, 0.0, 0.85), clampf(delta * 0.65, 0.0, 1.0))
@@ -673,16 +1065,20 @@ func _update_weather(delta: float) -> void:
 			weather_wetness = maxf(0.0, weather_wetness - delta * 0.045)
 			weather_puddles = maxf(0.0, weather_puddles - delta * 0.025)
 
+		if _lightning_age < 10.0:
+			_lightning_age += delta
+
 		if weather_preset == "thunderstorm":
 			_lightning_countdown -= delta
 			if _lightning_countdown <= 0.0:
-				_lightning_env = _rng.randf_range(0.85, 1.25)
-				_lightning_countdown = _rng.randf_range(3.6, 8.8)
+				_lightning_peak = _rng.randf_range(0.92, 1.30)
+				_lightning_age = 0.001
+				_place_lightning_strike()
+				_lightning_countdown = _rng.randf_range(2.0, 4.8)
 		else:
-			_lightning_countdown = minf(_lightning_countdown, 3.8)
+			_lightning_countdown = minf(_lightning_countdown, 2.4)
 
-		_lightning_env = maxf(0.0, _lightning_env - delta * 3.1)
-		weather_lightning = _lightning_env
+	_apply_lightning_visuals()
 
 
 func _update_celestial_lighting() -> void:
@@ -756,8 +1152,8 @@ func _update_celestial_lighting() -> void:
 		env.glow_bloom = lerpf(0.06, 0.14, clampf(night_factor * 0.7 + weather_rain * 0.45, 0.0, 1.0))
 		env.ssao_enabled = ssao_enabled_cfg
 		env.tonemap_exposure = lerpf(1.06, 1.04, night_factor)
-		# Genuine dynamic wet-only SSR (saves a full-screen raymarch pass on dry sunny days!)
-		var want_ssr := (ssr_mode == 2) or (ssr_mode == 1 and (weather_wetness > 0.06 or weather_puddles > 0.06 or weather_slush > 0.12))
+		# Genuine dynamic wet-only SSR (saves a full-screen raymarch pass on dry sunny days & matte snow!)
+		var want_ssr := (ssr_mode == 2) or (ssr_mode == 1 and (weather_wetness > 0.28 or weather_puddles > 0.10 or weather_slush > 0.28) and weather_snow_depth < 0.55)
 		if env.ssr_enabled != want_ssr:
 			env.ssr_enabled = want_ssr
 
@@ -1083,7 +1479,7 @@ func apply_quality_settings(cfg: Dictionary) -> void:
 		rain_particle_budget = clampi(int(cfg["rain_particles"]), 250, RAIN_PARTICLE_COUNT)
 		if _rain_particles != null and _rain_particles.amount != rain_particle_budget:
 			_rain_particles.amount = rain_particle_budget
-		var snow_amt := clampi(int(round(float(rain_particle_budget) * 0.92)), 250, SNOW_PARTICLE_COUNT)
+		var snow_amt := clampi(int(round(float(rain_particle_budget) * 1.55)), 400, SNOW_PARTICLE_COUNT)
 		if _snow_particles != null and _snow_particles.amount != snow_amt:
 			_snow_particles.amount = snow_amt
 	if cfg.has("splash_budget"):
@@ -1134,6 +1530,9 @@ func apply_quality_settings(cfg: Dictionary) -> void:
 			env.sky.radiance_size = Sky.RADIANCE_SIZE_64
 		else:
 			env.sky.radiance_size = Sky.RADIANCE_SIZE_128
+	if _sky_mat != null:
+		var q_steps := 14 if shadow_tier <= 1 else (18 if shadow_tier == 2 else (22 if shadow_tier == 3 else 28))
+		_sky_mat.set_shader_parameter("cloud_quality_steps", q_steps)
 
 	if rebuild_probes:
 		_build_reflection_probes()
@@ -1179,6 +1578,9 @@ func _build_reflection_probes() -> void:
 			rp.position = Vector3(px, ground_y + 42.0, pz)
 			rp.size = Vector3(cell_sz, 160.0, cell_sz)
 			rp.box_projection = true
+			rp.max_distance = 210.0
+			rp.mesh_lod_threshold = 4.0
+			rp.enable_shadows = false
 			rp.update_mode = ReflectionProbe.UPDATE_ONCE
 			rp.interior = false
 			rp.ambient_mode = ReflectionProbe.AMBIENT_DISABLED

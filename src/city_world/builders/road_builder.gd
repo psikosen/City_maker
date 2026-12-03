@@ -4,7 +4,7 @@ extends RefCounted
 ## Builds road asphalt, intersections, raised sidewalks, curb ramps, crosswalks,
 ## lane markings, bridges, and matched primitive/convex colliders from RoadGraph.
 
-static func build_roads(road_graph: RoadGraph, terrain: TerrainData, mats: MaterialLibrary, chunk_size: float = 128.0) -> Node3D:
+static func build_roads(road_graph: RoadGraph, terrain: TerrainData, mats: MaterialLibrary, chunk_size: float = 128.0, chunk_roots: Dictionary = {}) -> Node3D:
 	var root := Node3D.new()
 	root.name = "RoadNetwork"
 
@@ -25,7 +25,7 @@ static func build_roads(road_graph: RoadGraph, terrain: TerrainData, mats: Mater
 	for n in road_graph.nodes:
 		_build_junction(n, road_graph, chunk_buckets, eff_chunk_size, chunks_per_axis, collision_body)
 
-	# 3. Commit per-chunk meshes under RoadChunk_x_z so off-screen road chunks frustum-cull cleanly.
+	# 3. Commit per-chunk meshes under chunk_roots[cc] (when provided) so chunk distance culling hides distant roads!
 	var sorted_chunks: Array = chunk_buckets.keys()
 	sorted_chunks.sort_custom(func(a: Vector2i, b: Vector2i) -> bool:
 		return a.y < b.y if a.y != b.y else a.x < b.x
@@ -35,22 +35,25 @@ static func build_roads(road_graph: RoadGraph, terrain: TerrainData, mats: Mater
 		var layer_map: Dictionary = chunk_buckets[cc]
 		var chunk_node := Node3D.new()
 		chunk_node.name = "RoadChunk_%d_%d" % [cc.x, cc.y]
-		root.add_child(chunk_node)
+		var parent_target: Node3D = chunk_roots.get(cc, root) as Node3D
+		if parent_target == null:
+			parent_target = root
+		parent_target.add_child(chunk_node)
 
 		if layer_map.has("asphalt"):
 			_commit_surface(layer_map["asphalt"], "AsphaltMesh_%d_%d" % [cc.x, cc.y], mats.asphalt_mat, chunk_node, false, true, 0.0)
 		if layer_map.has("sidewalk"):
 			_commit_surface(layer_map["sidewalk"], "SidewalkMesh_%d_%d" % [cc.x, cc.y], mats.sidewalk_mat, chunk_node, false, true, 0.0)
 		if layer_map.has("marking_white"):
-			_commit_surface(layer_map["marking_white"], "MarkingsWhiteMesh_%d_%d" % [cc.x, cc.y], mats.marking_white_mat, chunk_node, false, false, 0.0)
+			_commit_surface(layer_map["marking_white"], "MarkingsWhiteMesh_%d_%d" % [cc.x, cc.y], mats.marking_white_mat, chunk_node, false, false, 380.0)
 		if layer_map.has("marking_yellow"):
-			_commit_surface(layer_map["marking_yellow"], "MarkingsYellowMesh_%d_%d" % [cc.x, cc.y], mats.marking_yellow_mat, chunk_node, false, false, 0.0)
+			_commit_surface(layer_map["marking_yellow"], "MarkingsYellowMesh_%d_%d" % [cc.x, cc.y], mats.marking_yellow_mat, chunk_node, false, false, 410.0)
 		if layer_map.has("bridge"):
 			_commit_surface(layer_map["bridge"], "BridgeConcreteMesh_%d_%d" % [cc.x, cc.y], mats.bridge_concrete_mat, chunk_node, true, true, 0.0)
 		if layer_map.has("drain"):
-			_commit_surface(layer_map["drain"], "StormDrainsMesh_%d_%d" % [cc.x, cc.y], mats.dark_metal_mat, chunk_node, false, false, 150.0)
+			_commit_surface(layer_map["drain"], "StormDrainsMesh_%d_%d" % [cc.x, cc.y], mats.dark_metal_mat, chunk_node, false, false, 145.0)
 		if layer_map.has("ada"):
-			_commit_surface(layer_map["ada"], "AdaTactilePadsMesh_%d_%d" % [cc.x, cc.y], mats.ada_tactile_mat, chunk_node, false, false, 150.0)
+			_commit_surface(layer_map["ada"], "AdaTactilePadsMesh_%d_%d" % [cc.x, cc.y], mats.ada_tactile_mat, chunk_node, false, false, 145.0)
 
 	return root
 
@@ -131,6 +134,9 @@ static func _build_edge(
 
 	var prev_p := road_graph.sample_edge_point_3d(e, t_start)
 	var ramp_len := 1.45
+	var road_col_run: Dictionary = {}
+	var sw_pos_run: Dictionary = {}
+	var sw_neg_run: Dictionary = {}
 
 	for si in range(seg_count):
 		var u0 := float(si) / float(seg_count)
@@ -154,8 +160,8 @@ static func _build_edge(
 		var b_m := Vector3(p1.x - side2.x * half_r, p1.y, p1.z - side2.y * half_r)
 		_emit_top_quad(asphalt_st, a_p, a_m, b_p, b_m)
 
-		# Matched asphalt collision slab
-		_add_segment_box_collider(col_body, p0, p1, yaw, e.road_width, 0.24, 0.0)
+		# Coalesced collinear asphalt collision slab
+		_extend_or_flush_col_run(col_body, road_col_run, p0, p1, yaw, e.road_width, 0.24, 0.0)
 
 		# Center & multi-lane markings
 		if e.road_class == "arterial":
@@ -222,7 +228,7 @@ static func _build_edge(
 				var sw_mid_off: float = (inner_off + outer_off) * 0.5
 				var sp0 := Vector3(p0.x + side2.x * sw_mid_off, p0.y + h0, p0.z + side2.y * sw_mid_off)
 				var sp1 := Vector3(p1.x + side2.x * sw_mid_off, p1.y + h1, p1.z + side2.y * sw_mid_off)
-				_add_segment_box_collider(col_body, sp0, sp1, yaw, sw_w, 0.34, 0.0)
+				_extend_or_flush_col_run(col_body, sw_pos_run if s_sign > 0.0 else sw_neg_run, sp0, sp1, yaw, sw_w, 0.34, 0.0)
 
 		# Bridge deck & safety parapets over creek
 		if in_bridge:
@@ -245,6 +251,10 @@ static func _build_edge(
 				var r1 := Vector3(p1.x + side2.x * rail_off, p1.y + 1.05, p1.z + side2.y * rail_off)
 				_emit_box_beam(bridge_st, r0 - Vector3(0, 0.5, 0), r1 - Vector3(0, 0.5, 0), side2, 0.28, 1.05)
 				_add_segment_box_collider(col_body, r0, r1, yaw, 0.30, 1.15, 0.0)
+
+	_flush_col_run(col_body, road_col_run, yaw)
+	_flush_col_run(col_body, sw_pos_run, yaw)
+	_flush_col_run(col_body, sw_neg_run, yaw)
 
 	# River bridge piers (every ~16m) + cross-caps + arterial architectural portal towers.
 	if e.is_bridge:
@@ -446,6 +456,52 @@ static func _build_junction(
 				var f1 := fillet[fi + 1]
 				_emit_side_quad(sidewalk_st, Vector3(f1.x, y + 0.04, f1.y), Vector3(f0.x, y + 0.04, f0.y), y - 0.15, y - 0.15)
 			_add_triangulated_slab_collider(col_body, corner_poly, y + 0.04, 0.26)
+
+
+static func _extend_or_flush_col_run(
+	col_body: StaticBody3D,
+	run: Dictionary,
+	p0: Vector3,
+	p1: Vector3,
+	yaw: float,
+	width: float,
+	thickness: float,
+	y_offset: float
+) -> void:
+	var h_len := maxf(0.001, Vector2(p1.x - p0.x, p1.z - p0.z).length())
+	var cur_slope := (p1.y - p0.y) / h_len
+	if not run.is_empty():
+		var r_start: Vector3 = run["p0"]
+		var r_end: Vector3 = run["p1"]
+		var r_slope: float = float(run["slope"])
+		var total_h := maxf(0.001, Vector2(p1.x - r_start.x, p1.z - r_start.z).length())
+		var prev_h := Vector2(r_end.x - r_start.x, r_end.z - r_start.z).length()
+		var interp_y := lerpf(r_start.y, p1.y, clampf(prev_h / total_h, 0.0, 1.0))
+		if absf(cur_slope - r_slope) < 0.004 and absf(interp_y - r_end.y) < 0.012 and total_h < 96.0:
+			run["p1"] = p1
+			return
+		_flush_col_run(col_body, run, yaw)
+	run["p0"] = p0
+	run["p1"] = p1
+	run["slope"] = cur_slope
+	run["width"] = width
+	run["thickness"] = thickness
+	run["y_offset"] = y_offset
+
+
+static func _flush_col_run(col_body: StaticBody3D, run: Dictionary, yaw: float) -> void:
+	if run.is_empty():
+		return
+	_add_segment_box_collider(
+		col_body,
+		run["p0"],
+		run["p1"],
+		yaw,
+		float(run["width"]),
+		float(run["thickness"]),
+		float(run["y_offset"])
+	)
+	run.clear()
 
 
 static func _add_segment_box_collider(col_body: StaticBody3D, p0: Vector3, p1: Vector3, yaw: float, width: float, thickness: float, y_offset: float) -> void:

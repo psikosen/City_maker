@@ -33,10 +33,13 @@ void vertex() {
 		+ wind_perp * (branch_osc * COLOR.g * 0.45) * eff_w;
 
 	vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	float flutter = sin(TIME * (5.2 + w_mag * 1.4) + wp.x * 1.8 + wp.y * 1.3 + COLOR.a * 6.28318) * COLOR.b;
+	float snow_damp = 1.0 - weather_snow_depth * 0.45;
+	float flutter = sin(TIME * (5.2 + w_mag * 1.4) + wp.x * 1.8 + wp.y * 1.3 + COLOR.a * 6.28318) * COLOR.b * snow_damp;
 	VERTEX.x += macro_xz.x + flutter * 0.32 * eff_w;
-	VERTEX.y += cos(TIME * 4.6 + wp.z * 1.9 + COLOR.a * 6.28318) * COLOR.b * 0.18 * eff_w;
+	VERTEX.y += cos(TIME * 4.6 + wp.z * 1.9 + COLOR.a * 6.28318) * COLOR.b * 0.18 * eff_w * snow_damp;
 	VERTEX.z += macro_xz.y + cos(TIME * 4.9 + wp.x * 1.5 + wp.z * 1.7) * COLOR.b * 0.28 * eff_w;
+	// Outer branches sag slightly under heavy accumulated snow load
+	VERTEX.y -= weather_snow_depth * (0.11 * COLOR.r + 0.06 * COLOR.g) * (1.0 - weather_slush * 0.40);
 
 	v_local_pos = VERTEX;
 	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
@@ -61,12 +64,14 @@ void fragment() {
 	col *= tex.rgb * v_canopy_ao;
 	col *= mix(1.0, 0.84, weather_wetness);
 
-	// Winter snow frosting & accumulation on upper canopy crowns
+	// Lush winter snow cushions & frost crystals across upper canopy crowns
 	float snow_cap = 0.0;
 	if (weather_snow_depth > 0.01) {
-		float crown_up = smoothstep(0.68, 1.12, v_canopy_ao) * smoothstep(0.15, 0.75, sun_mix);
-		snow_cap = clamp(crown_up * weather_snow_depth * 1.45 * (1.0 - weather_slush * 0.45), 0.0, 0.92);
-		col = mix(col, vec3(0.90, 0.94, 0.98), snow_cap);
+		float crown_up = smoothstep(0.52, 1.04, v_canopy_ao) * smoothstep(0.06, 0.62, sun_mix);
+		snow_cap = clamp(crown_up * weather_snow_depth * 1.72 * (1.0 - weather_slush * 0.38), 0.0, 0.96);
+		vec3 s_col = mix(vec3(0.86, 0.91, 0.98), vec3(0.97, 0.985, 1.00), smoothstep(0.35, 0.85, tex.g));
+		s_col = mix(s_col, vec3(0.58, 0.63, 0.69), weather_slush * 0.55);
+		col = mix(col, s_col, snow_cap);
 	}
 
 	ALBEDO = col;

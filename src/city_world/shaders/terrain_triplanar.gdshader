@@ -146,15 +146,15 @@ void fragment() {
 	// Dynamic Snow Piling & Accumulation with drifts, crystal micro-sparkles & slush melt edges
 	float snow_cov = 0.0;
 	if (weather_snow_depth > 0.01) {
-		float above_w = smoothstep(water_level + 0.18, water_level + 0.78, v_world_pos.y);
+		float above_w = smoothstep(water_level + 0.16, water_level + 0.72, v_world_pos.y);
 		float drift_n = macro_n * 0.55 + mid_n * 0.45;
-		float raw_s = weather_snow_depth * 1.48 * (1.0 - steep_mask * 0.75) * above_w - (1.0 - drift_n) * 0.36;
-		snow_cov = clamp(smoothstep(0.04, 0.44, raw_s), 0.0, 1.0);
-		vec3 fresh_snow = mix(vec3(0.84, 0.89, 0.96), vec3(0.96, 0.98, 1.00), smoothstep(0.22, 0.78, mid_n));
-		vec3 slush_col = vec3(0.56, 0.60, 0.65);
+		float raw_s = weather_snow_depth * 1.65 * (1.0 - steep_mask * 0.66) * above_w - (1.0 - drift_n) * 0.24;
+		snow_cov = clamp(smoothstep(0.03, 0.38, raw_s), 0.0, 1.0);
+		vec3 fresh_snow = mix(vec3(0.84, 0.90, 0.97), vec3(0.97, 0.985, 1.00), smoothstep(0.20, 0.80, mid_n));
+		vec3 slush_col = vec3(0.54, 0.59, 0.65);
 		vec3 s_col = mix(fresh_snow, slush_col, weather_slush * 0.65);
-		float snow_glint = smoothstep(0.90, 0.995, hash21(floor(xz * 22.0))) * fine_fade * (1.0 - weather_slush);
-		s_col += vec3(0.28, 0.31, 0.36) * snow_glint;
+		float snow_glint = smoothstep(0.88, 0.994, hash21(floor(xz * 24.0))) * fine_fade * (1.0 - weather_slush);
+		s_col += vec3(0.30, 0.34, 0.40) * snow_glint;
 		col = mix(col, s_col, snow_cov);
 	}
 

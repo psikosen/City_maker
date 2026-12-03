@@ -7,6 +7,7 @@ uniform vec3 moss_tint : source_color = vec3(0.18, 0.28, 0.14);
 
 varying vec3 v_local_pos;
 varying vec3 v_world_pos;
+varying vec3 v_world_normal;
 
 float hash31(vec3 p) {
 	p = fract(p * 0.3183099 + 0.1);
@@ -47,6 +48,8 @@ uniform float wind_strength : hint_range(0.0, 0.5) = 0.07;
 
 global uniform vec2 wind_vector;
 global uniform float weather_wetness;
+global uniform float weather_snow_depth;
+global uniform float weather_slush;
 
 void vertex() {
 	vec3 root_wp = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
@@ -63,6 +66,7 @@ void vertex() {
 	VERTEX.z += offset_xz.y;
 	v_local_pos = VERTEX;
 	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	v_world_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 }
 
 void fragment() {
@@ -82,8 +86,20 @@ void fragment() {
 	vec3 world_bump = (MODEL_MATRIX * vec4((b0 - bx) * 0.55, 0.0, (b0 - bz) * 0.55, 0.0)).xyz;
 	NORMAL = normalize(NORMAL + (VIEW_MATRIX * vec4(world_bump, 0.0)).xyz);
 
-	ALBEDO = col * mix(1.0, 0.58, weather_wetness);
-	ROUGHNESS = mix(mix(0.96, 0.84, ridge), 0.36, weather_wetness);
+	col *= mix(1.0, 0.58, weather_wetness);
+	float bark_snow = 0.0;
+	if (weather_snow_depth > 0.01) {
+		vec2 w_dir = length(wind_vector) > 0.01 ? normalize(wind_vector) : vec2(0.86, 0.51);
+		float branch_top = smoothstep(0.24, 0.72, v_world_normal.y);
+		float windward = smoothstep(0.10, 0.75, dot(normalize(v_world_normal.xz + vec2(0.001)), -w_dir)) * ridge * 0.55;
+		float root_drift = (1.0 - smoothstep(0.06, 0.46, v_local_pos.y)) * 0.78;
+		bark_snow = clamp((branch_top * 1.15 + windward + root_drift) * weather_snow_depth * (1.0 - weather_slush * 0.40), 0.0, 0.94);
+		vec3 s_col = mix(vec3(0.86, 0.91, 0.97), vec3(0.58, 0.62, 0.68), weather_slush * 0.55);
+		col = mix(col, s_col, bark_snow);
+	}
+
+	ALBEDO = col;
+	ROUGHNESS = mix(mix(mix(0.96, 0.84, ridge), 0.36, weather_wetness), mix(0.78, 0.28, weather_slush), bark_snow);
 	METALLIC = 0.0;
-	SPECULAR = mix(0.45, 0.75, weather_wetness);
+	SPECULAR = mix(mix(0.45, 0.75, weather_wetness), 0.42, bark_snow);
 }

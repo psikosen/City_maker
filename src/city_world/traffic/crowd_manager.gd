@@ -63,6 +63,10 @@ var _p_paths: Array = [] # Array[Array[Dictionary {edge_id, dir}]]
 
 var _sep_grid: Dictionary = {}
 var _active_crosswalk_peds: PackedVector3Array = PackedVector3Array()
+var _tmp_pos: Vector3 = Vector3.ZERO
+var _tmp_fwd: Vector3 = Vector3.FORWARD
+var _tmp_sep_lat: float = 0.0
+var _tmp_sep_spd: float = 1.0
 
 var _ped_mmi: MultiMeshInstance3D = null
 var _ped_mm: MultiMesh = null
@@ -406,9 +410,9 @@ func _start_route_at_progress(idx: int, start_nid: int, goal_nid: int, prog: flo
 	_p_cur_speed[idx] = float(scheduler.citizens[idx].walk_speed) if _p_state[idx] == STATE_WALKING else 0.0
 
 	var init_lat := _compute_edge_lat_offset(ed, dir_v, _p_lat_off[idx], 0.0)
-	var sm := _sample_edge(ed, chosen_s, dir_v, init_lat)
-	_p_pos[idx] = sm["pos"]
-	_p_fwd[idx] = sm["fwd"]
+	_sample_edge_into(ed, chosen_s, dir_v, init_lat)
+	_p_pos[idx] = _tmp_pos
+	_p_fwd[idx] = _tmp_fwd
 	if ed.is_crosswalk and _p_state[idx] == STATE_WALKING and chosen_s > 0.45 and chosen_s < float(ed.total_length) - 0.45:
 		_active_crosswalk_peds.append(_p_pos[idx])
 
@@ -552,9 +556,9 @@ func _simulate_citizens(base_dt: float) -> void:
 		var want_spd := base_spd
 		var target_sep_lat := 0.0
 		if not is_far:
-			var sep_push := _compute_local_separation(i, pos_cur, _p_fwd[i])
-			want_spd = base_spd * float(sep_push["spd_mult"])
-			target_sep_lat = clampf(float(sep_push["lat_push"]), -0.45, 0.45)
+			_compute_local_separation_into(i, pos_cur, _p_fwd[i])
+			want_spd = base_spd * _tmp_sep_spd
+			target_sep_lat = clampf(_tmp_sep_lat, -0.45, 0.45)
 		_p_sep_lat[i] = lerpf(_p_sep_lat[i], target_sep_lat, clampf(dt * 5.0, 0.0, 1.0))
 		var spd := lerpf(_p_cur_speed[i], want_spd, clampf(dt * 8.0, 0.0, 1.0))
 		_p_cur_speed[i] = spd
@@ -569,9 +573,9 @@ func _simulate_citizens(base_dt: float) -> void:
 		if not finished_edge:
 			_p_s[i] = s_next
 			_p_phase[i] = fposmod(_p_phase[i] + spd * dt * 4.7, TAU)
-			var sm := _sample_edge(ed, s_next, dir_v, signed_lat)
-			_p_pos[i] = sm["pos"]
-			_p_fwd[i] = sm["fwd"]
+			_sample_edge_into(ed, s_next, dir_v, signed_lat)
+			_p_pos[i] = _tmp_pos
+			_p_fwd[i] = _tmp_fwd
 			if ed.is_crosswalk and s_next > 0.45 and s_next < ed_len - 0.45:
 				_active_crosswalk_peds.append(_p_pos[i])
 		else:
@@ -589,9 +593,9 @@ func _simulate_citizens(base_dt: float) -> void:
 				var curb_pad := 0.08 + float(i % 5) * 0.11 if nxt_ed.is_crosswalk else 0.08
 				_p_s[i] = curb_pad if nxt_dir == 1 else maxf(0.08, float(nxt_ed.total_length) - curb_pad)
 				var nxt_lat := _compute_edge_lat_offset(nxt_ed, nxt_dir, _p_lat_off[i], _p_sep_lat[i])
-				var sm_n := _sample_edge(nxt_ed, _p_s[i], nxt_dir, nxt_lat)
-				_p_pos[i] = sm_n["pos"]
-				_p_fwd[i] = sm_n["fwd"]
+				_sample_edge_into(nxt_ed, _p_s[i], nxt_dir, nxt_lat)
+				_p_pos[i] = _tmp_pos
+				_p_fwd[i] = _tmp_fwd
 				# Check signal before stepping into a signalized crosswalk!
 				if nxt_ed.is_crosswalk and nxt_ed.signal_node_id != -1 and _traffic_manager != null:
 					if _traffic_manager.get_pedestrian_walk_state(nxt_ed.signal_node_id, nxt_ed.crosses_ns_traffic) != TrafficManagerScript.PED_WALK:
@@ -646,7 +650,7 @@ func _on_citizen_arrived(idx: int, sl) -> void:
 		_p_pos[idx] = target_a.pos
 
 
-func _compute_local_separation(self_idx: int, pos: Vector3, fwd: Vector3) -> Dictionary:
+func _compute_local_separation_into(self_idx: int, pos: Vector3, fwd: Vector3) -> void:
 	var cx := int(floor(pos.x / SEP_CELL_SIZE))
 	var cz := int(floor(pos.z / SEP_CELL_SIZE))
 	var lat_push := 0.0
@@ -673,11 +677,11 @@ func _compute_local_separation(self_idx: int, pos: Vector3, fwd: Vector3) -> Dic
 					continue
 				var lat_d := dx * right_x + dz * right_z
 				if absf(lat_d) < 0.85:
-					# Sidestep right away from nearby pedestrian
 					lat_push += (0.42 if lat_d <= 0.0 else -0.42) * (1.0 - sqrt(d2) / 1.8)
 					if fwd_d > 0.1 and fwd_d < 1.15 and absf(lat_d) < 0.42:
 						spd_mult = minf(spd_mult, 0.58)
-	return {"lat_push": lat_push, "spd_mult": spd_mult}
+	_tmp_sep_lat = lat_push
+	_tmp_sep_spd = spd_mult
 
 
 static func _compute_edge_lat_offset(ed, dir_val: int, personal_off: float, sep_lat: float) -> float:
@@ -698,7 +702,7 @@ static func _anchor_scatter_offset(idx: int, radius: float) -> Vector3:
 	return Vector3(cos(ang) * r, 0.0, sin(ang) * r)
 
 
-func _sample_edge(ed, s: float, dir_val: int, signed_lat: float) -> Dictionary:
+func _sample_edge_into(ed, s: float, dir_val: int, signed_lat: float) -> void:
 	var pts: PackedVector3Array = ed.points
 	var cum: PackedFloat32Array = ed.cum_lengths
 	var cnt := pts.size()
@@ -728,10 +732,8 @@ func _sample_edge(ed, s: float, dir_val: int, signed_lat: float) -> Dictionary:
 	pos.x += right_xz.x * signed_lat
 	pos.z += right_xz.y * signed_lat
 	var travel_xz := fwd_xz * float(dir_val)
-	return {
-		"pos": pos,
-		"fwd": Vector3(travel_xz.x, 0.0, travel_xz.y),
-	}
+	_tmp_pos = pos
+	_tmp_fwd = Vector3(travel_xz.x, 0.0, travel_xz.y)
 
 
 func _build_renderers() -> void:
@@ -857,6 +859,13 @@ func _upload_multimeshes(cam_pos: Vector3) -> void:
 	_bag_mmi.visible = (bag_slot > 0)
 	_umb_mm.visible_instance_count = umb_slot
 	_umb_mmi.visible = (umb_slot > 0)
+
+
+static func clear_static_caches() -> void:
+	_cached_ped_mesh = null
+	_cached_bag_mesh = null
+	_cached_umbrella_mesh = null
+	_cached_accessory_shader = null
 
 
 static func _ensure_shared_meshes() -> void:
@@ -1038,12 +1047,15 @@ static func _emit_tapered_box(st: SurfaceTool, center: Vector3, bot_size: Vector
 	var t01 := center + Vector3(-hx1, hy, hz1)
 	var t11 := center + Vector3(hx1, hy, hz1)
 
+	var h_safe := maxf(0.001, bot_size.y)
+	var slope_z := (hz0 - hz1) / h_safe
+	var slope_x := (hx0 - hx1) / h_safe
 	_emit_quad(st, t00, t10, t01, t11, Vector3.UP, col)
 	_emit_quad(st, b01, b11, b00, b10, Vector3.DOWN, col)
-	_emit_quad(st, t01, t11, b01, b11, (t01 - b01).cross(t11 - b01).normalized(), col)
-	_emit_quad(st, t10, t00, b10, b00, (t10 - b10).cross(t00 - b10).normalized(), col)
-	_emit_quad(st, t11, t10, b11, b10, (t11 - b11).cross(t10 - b11).normalized(), col)
-	_emit_quad(st, t00, t01, b00, b01, (t00 - b00).cross(t01 - b00).normalized(), col)
+	_emit_quad(st, t01, t11, b01, b11, Vector3(0.0, slope_z, 1.0).normalized(), col)
+	_emit_quad(st, t10, t00, b10, b00, Vector3(0.0, slope_z, -1.0).normalized(), col)
+	_emit_quad(st, t11, t10, b11, b10, Vector3(1.0, slope_x, 0.0).normalized(), col)
+	_emit_quad(st, t00, t01, b00, b01, Vector3(-1.0, slope_x, 0.0).normalized(), col)
 
 
 static func _emit_quad(st: SurfaceTool, tl: Vector3, tr: Vector3, bl: Vector3, br: Vector3, desired_n: Vector3, col: Color) -> void:

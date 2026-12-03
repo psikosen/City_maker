@@ -57,9 +57,17 @@ static func generate_base_terrain(config: CityConfig, district_centers: Dictiona
 	var ind_r_sq := ind_radius * ind_radius
 	var h_arr := terrain.heights
 	var gw := terrain.grid_w
+	var has_beach := terrain.beach_enabled
+	var coast_z_min := terrain.beach_shore_z - 175.0
+	var shore_z_lut := PackedFloat32Array()
+	if has_beach:
+		shore_z_lut.resize(gw)
+		for ix_s in range(gw):
+			shore_z_lut[ix_s] = terrain.get_beach_shore_z(float(ix_s) * terrain.step_m)
 
 	for iz in range(terrain.grid_d):
 		var wz := float(iz) * terrain.step_m
+		var in_coast_band := has_beach and (wz > coast_z_min)
 		var cx_at_z := DistrictGenerator.eval_creek_x(wz, district_centers)
 		var dz_res := wz - res_center.y
 		var dz_res_sq := dz_res * dz_res
@@ -111,8 +119,8 @@ static func generate_base_terrain(config: CityConfig, district_centers: Dictiona
 					h = lerpf(bank_target, h, smooth_b * 0.4)
 
 			# Sculpt South Coast Beachfront: elevated dune terrace -> wide golden beach -> ocean seabed!
-			if terrain.beach_enabled:
-				var shore_z := terrain.get_beach_shore_z(wx)
+			if in_coast_band:
+				var shore_z := shore_z_lut[ix]
 				var z_rel := wz - shore_z
 				if z_rel > -148.0:
 					var dune_undul := sin(wx * 0.025 + wz * 0.015) * 0.22 + d_val * 0.16

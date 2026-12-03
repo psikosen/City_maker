@@ -20,9 +20,11 @@ var _bench_center: Vector2 = Vector2.ZERO
 var _bench_base_y: float = 12.0
 var _bench_peak_interiors: int = 0
 var _bench_peak_draws: int = 0
+var _shutting_down: bool = false
 
 
 func _ready() -> void:
+	get_tree().set_auto_accept_quit(false)
 	atmosphere = get_node_or_null("AtmosphereController") as AtmosphereController
 	if atmosphere == null:
 		atmosphere = AtmosphereController.new()
@@ -36,11 +38,13 @@ func _ready() -> void:
 	hud.atmosphere = atmosphere
 	player.status_message.connect(hud.show_status)
 
+	var t_build0 := Time.get_ticks_usec()
 	var seed_override := _parse_seed_arg()
 	if seed_override != -1:
 		city_world.build_from_seed(seed_override)
 	elif city_world.plan == null:
 		city_world.build_from_seed(city_world.default_seed)
+	var startup_build_ms := float(Time.get_ticks_usec() - t_build0) / 1000.0
 
 	atmosphere.setup(world_env, sun_light, city_world, player)
 
@@ -49,37 +53,42 @@ func _ready() -> void:
 	add_child(performance)
 	hud.performance = performance
 	performance.status_message.connect(hud.show_status)
-	var is_auto_run := _has_flag("--benchmark") or OS.has_feature("movie") or DisplayServer.get_name().to_lower().contains("headless")
+	var is_auto_run := _has_flag("--benchmark") or _has_flag("--profile") or _parse_str_arg("--screenshot=") != "" or OS.has_feature("movie") or DisplayServer.get_name().to_lower().contains("headless")
 	performance.setup(city_world, atmosphere, player, not is_auto_run)
 
 	var q_arg := _parse_str_arg("--quality=")
 	if not q_arg.is_empty():
 		performance.apply_preset(q_arg, false)
+	var perf_dirty := false
 	var rs_arg := _parse_float_arg("--render-scale=", -1.0)
 	if rs_arg > 0.0:
 		performance.render_scale = clampf(rs_arg, 0.50, 1.00)
-		performance.apply_all_settings(false)
+		perf_dirty = true
 	var fsr_arg := _parse_str_arg("--fsr2=").to_lower()
 	if fsr_arg == "on" or fsr_arg == "1" or fsr_arg == "true":
 		performance.upscaler_mode = 1
-		performance.apply_all_settings(false)
+		perf_dirty = true
 	elif fsr_arg == "off" or fsr_arg == "0" or fsr_arg == "false":
 		performance.upscaler_mode = 0
-		performance.apply_all_settings(false)
+		perf_dirty = true
 	var vs_arg := _parse_str_arg("--vsync=").to_lower()
 	if vs_arg == "off" or vs_arg == "0" or vs_arg == "false":
 		performance.vsync_enabled = false
-		performance.apply_all_settings(false)
+		perf_dirty = true
 	elif vs_arg == "on" or vs_arg == "1" or vs_arg == "true":
 		performance.vsync_enabled = true
-		performance.apply_all_settings(false)
+		perf_dirty = true
 	var af_arg := _parse_str_arg("--auto-fps=").to_lower()
 	if af_arg == "on" or af_arg == "1" or af_arg == "true":
 		var tf := int(_parse_float_arg("--target-fps=", 60.0))
 		performance.target_fps = clampi(tf, 24, 120)
 		performance.set_auto_fps_enabled(true, false)
+		perf_dirty = false
 	elif af_arg == "off" or af_arg == "0" or af_arg == "false":
 		performance.set_auto_fps_enabled(false, false)
+		perf_dirty = false
+	if perf_dirty:
+		performance.apply_all_settings(false)
 	if _parse_str_arg("--perf-menu=").to_lower() in ["on", "1", "true"]:
 		performance.set_menu_open(true)
 
@@ -221,6 +230,8 @@ func _ready() -> void:
 		city_world.update_interior_streaming(player.global_position, 16)
 		city_world._update_chunk_visibility(player.global_position, true)
 		atmosphere.step_simulation(0.0)
+		if _parse_str_arg("--lightning=").to_lower() in ["1", "on", "true"]:
+			atmosphere.trigger_lightning(_parse_float_arg("--lightning-strength=", 1.15))
 		# Pre-sync scheduled NPCs & multi-lane traffic immediately to the launch hour/weather & camera position
 		if city_world.crowd_manager != null and city_world.traffic_manager != null:
 			var eff_precip := clampf(maxf(atmosphere.weather_rain, atmosphere.weather_snow * 0.90), 0.0, 1.0)
@@ -235,6 +246,33 @@ func _ready() -> void:
 			atmosphere.get_weather_label(),
 			p.blueprints.size(),
 		])
+		if _has_flag("--profile"):
+			_run_diagnostics_profile(startup_build_ms)
+			if not _bench_active:
+				_clean_shutdown_and_quit(0)
+		var shot_out := _parse_str_arg("--screenshot=")
+		if not shot_out.is_empty():
+			_capture_screenshot_and_quit(shot_out)
+
+
+func _capture_screenshot_and_quit(out_path: String) -> void:
+	var has_lightning := _parse_str_arg("--lightning=").to_lower() in ["1", "on", "true"]
+	for _f in range(5):
+		await get_tree().process_frame
+	if has_lightning and atmosphere != null:
+		# Capture right at the dart-leader return stroke peak with full 3D forked reach!
+		atmosphere._lightning_age = 0.090
+		atmosphere._apply_lightning_visuals()
+		atmosphere._update_celestial_lighting()
+		atmosphere._sync_shader_globals()
+		await get_tree().process_frame
+	await RenderingServer.frame_post_draw
+	if not DisplayServer.get_name().to_lower().contains("headless"):
+		var img := get_viewport().get_texture().get_image()
+		if img != null:
+			img.save_png(out_path)
+			print("[SCREENSHOT] saved %s (%dx%d)" % [out_path, img.get_width(), img.get_height()])
+	_clean_shutdown_and_quit(0)
 
 
 func _process(delta: float) -> void:
@@ -286,7 +324,91 @@ func _finish_benchmark() -> void:
 	print("[BENCH] samples=%d avg_fps=%.2f p5_low_fps=%.2f avg_ms=%.2f p95_ms=%.2f max_ms=%.2f peak_active_interiors=%d peak_draw_calls=%d" % [
 		n, avg_fps, p5_low_fps, avg_ms, p95_ms, max_ms, _bench_peak_interiors, _bench_peak_draws
 	])
-	get_tree().quit(0)
+	_clean_shutdown_and_quit(0)
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_clean_shutdown_and_quit(0)
+
+
+func _clean_shutdown_and_quit(code: int) -> void:
+	if _shutting_down:
+		return
+	_shutting_down = true
+	set_process(false)
+	if world_env != null and is_instance_valid(world_env) and world_env.environment != null:
+		var env := world_env.environment
+		env.glow_enabled = false
+		env.ssao_enabled = false
+		env.ssr_enabled = false
+		env.ssil_enabled = false
+		env.sdfgi_enabled = false
+	if atmosphere != null and is_instance_valid(atmosphere):
+		remove_child(atmosphere)
+		atmosphere.free()
+		atmosphere = null
+	if city_world != null and is_instance_valid(city_world):
+		remove_child(city_world)
+		city_world.free()
+		city_world = null
+	if not DisplayServer.get_name().to_lower().contains("headless"):
+		await get_tree().process_frame
+		await get_tree().process_frame
+	if world_env != null and is_instance_valid(world_env):
+		world_env.environment = null
+	get_tree().quit(code)
+
+
+func _run_diagnostics_profile(startup_ms: float) -> void:
+	var total_nodes := 0
+	var mesh_instances := 0
+	var multimesh_instances := 0
+	var static_bodies := 0
+	var col_shapes := 0
+	var road_cols := 0
+	var empty_props := 0
+	var stack: Array[Node] = [city_world]
+	while not stack.is_empty():
+		var cur: Node = stack.pop_back()
+		total_nodes += 1
+		if cur is MeshInstance3D:
+			mesh_instances += 1
+		elif cur is MultiMeshInstance3D:
+			multimesh_instances += 1
+		elif cur is StaticBody3D:
+			static_bodies += 1
+		elif cur is CollisionShape3D:
+			col_shapes += 1
+			if cur.get_parent() != null and cur.get_parent().name == "RoadCollision":
+				road_cols += 1
+		if cur is Node3D and not (cur is VisualInstance3D) and not (cur is CollisionObject3D) and String(cur.name).begins_with("Prop_") and cur.get_child_count() == 0:
+			empty_props += 1
+		for ch in cur.get_children():
+			stack.append(ch)
+
+	var t_plan0 := Time.get_ticks_usec()
+	var cfg_p := CityConfig.new()
+	cfg_p.world_seed = city_world.plan.config.world_seed
+	var _p_test := CityWorld.generate_plan_only(cfg_p)
+	var plan_ms := float(Time.get_ticks_usec() - t_plan0) / 1000.0
+
+	var cm_usec := 0.0
+	var tm_usec := 0.0
+	if city_world.crowd_manager != null and city_world.traffic_manager != null:
+		var cam_p := city_world.plan.spawn_position
+		var s0 := Time.get_ticks_usec()
+		for _i in range(120):
+			city_world.crowd_manager.step(0.0166, cam_p, 0.0, 8.1, 0.25)
+		cm_usec = float(Time.get_ticks_usec() - s0) / 120.0
+		s0 = Time.get_ticks_usec()
+		for _i in range(120):
+			city_world.traffic_manager.step(0.0166, cam_p, 0.0, 8.1, 0.25, 0.35)
+		tm_usec = float(Time.get_ticks_usec() - s0) / 120.0
+
+	print("[PROFILE] startup_total=%.1fms plan_only=%.1fms nodes=%d meshes=%d multimeshes=%d static_bodies=%d col_shapes=%d (road_cols=%d) empty_props=%d sim_crowd=%.1fusec sim_traffic=%.1fusec" % [
+		startup_ms, plan_ms, total_nodes, mesh_instances, multimesh_instances, static_bodies, col_shapes, road_cols, empty_props, cm_usec, tm_usec
+	])
 
 
 func _has_flag(flag_name: String) -> bool:

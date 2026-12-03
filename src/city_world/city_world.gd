@@ -48,6 +48,12 @@ var _world_container: Node3D = null
 var viewer_node: Node3D = null
 var _atmosphere_node: Node = null
 var _stream_timer: float = 0.0
+var _build_epoch: int = 0
+static var _live_instances: int = 0
+
+
+func _enter_tree() -> void:
+	_live_instances += 1
 
 
 func _ready() -> void:
@@ -58,9 +64,32 @@ func _ready() -> void:
 
 
 func _exit_tree() -> void:
+	_build_epoch += 1
 	_flush_pending_bp_tasks()
 	_pending_floor_builds.clear()
 	_clear_interior_cache(true)
+	if _world_container != null and is_instance_valid(_world_container):
+		if _world_container.get_parent() != null:
+			_world_container.get_parent().remove_child(_world_container)
+		_world_container.free()
+		_world_container = null
+	chunk_roots.clear()
+	doors_by_id.clear()
+	buildings_by_id.clear()
+	_active_interiors.clear()
+	traffic_manager = null
+	crowd_manager = null
+	if mats != null:
+		mats.dispose()
+		mats = null
+	_live_instances = maxi(0, _live_instances - 1)
+	if _live_instances == 0:
+		TreeGenerator.clear_cache()
+		FloraGenerator.clear_cache()
+		TerrainBuilder.clear_static_caches()
+		PropBuilder.clear_static_caches()
+		TrafficManagerScript.clear_static_caches()
+		CrowdManagerScript.clear_static_caches()
 
 
 func _flush_pending_bp_tasks() -> void:
@@ -83,7 +112,8 @@ func _poll_pending_bp_tasks() -> void:
 			if tid >= 0:
 				WorkerThreadPool.wait_for_task_completion(tid)
 			var res_arr: Array = info.get("result", [])
-			if not res_arr.is_empty() and res_arr[0] != null:
+			var task_epoch: int = int(info.get("epoch", -1))
+			if task_epoch == _build_epoch and not res_arr.is_empty() and res_arr[0] != null:
 				interior_blueprints[b_id] = res_arr[0]
 			done_ids.append(String(b_id))
 	for b_id in done_ids:
@@ -93,14 +123,15 @@ func _poll_pending_bp_tasks() -> void:
 func _queue_async_blueprint_prewarm(b_id: String, bp: BuildingBlueprint) -> void:
 	if config == null or interior_blueprints.has(b_id) or _pending_bp_tasks.has(b_id):
 		return
-	if _pending_bp_tasks.size() >= 3:
+	if _pending_bp_tasks.size() >= 6:
 		return
 	var seed_v: int = config.world_seed
+	var epoch_v: int = _build_epoch
 	var res_box: Array = []
 	var tid := WorkerThreadPool.add_task(func() -> void:
 		res_box.append(InteriorGenerator.generate(bp, seed_v))
 	)
-	_pending_bp_tasks[b_id] = {"task_id": tid, "result": res_box}
+	_pending_bp_tasks[b_id] = {"task_id": tid, "result": res_box, "epoch": epoch_v}
 
 
 func _step_pending_floor_builds(floors_per_tick: int = 2) -> void:
@@ -152,13 +183,24 @@ func _process(delta: float) -> void:
 	if _atmosphere_node == null and get_parent() != null:
 		_atmosphere_node = get_parent().get_node_or_null("AtmosphereController")
 
-	var viewer_pos := viewer_node.global_position if viewer_node != null else plan.spawn_position
-	var nf := float(_atmosphere_node.get("night_factor")) if _atmosphere_node != null else 0.0
-	var tod_h := float(_atmosphere_node.get("time_of_day_hour")) if _atmosphere_node != null else 10.5
-	var w_rain := float(_atmosphere_node.get("weather_rain")) if _atmosphere_node != null else 0.0
-	var w_snow := float(_atmosphere_node.get("weather_snow")) if _atmosphere_node != null else 0.0
-	var w_snow_depth := float(_atmosphere_node.get("weather_snow_depth")) if _atmosphere_node != null else 0.0
-	var w_wet := float(_atmosphere_node.get("weather_wetness")) if _atmosphere_node != null else 0.0
+	var viewer_pos := plan.spawn_position
+	if viewer_node != null and is_instance_valid(viewer_node):
+		viewer_pos = viewer_node.call("get_camera_world_pos") if viewer_node.has_method("get_camera_world_pos") else viewer_node.global_position
+	var nf := 0.0
+	var tod_h := 10.5
+	var w_rain := 0.0
+	var w_snow := 0.0
+	var w_snow_depth := 0.0
+	var w_wet := 0.0
+	if _atmosphere_node != null and is_instance_valid(_atmosphere_node):
+		var atm := _atmosphere_node as AtmosphereController
+		if atm != null:
+			nf = atm.night_factor
+			tod_h = atm.time_of_day_hour
+			w_rain = atm.weather_rain
+			w_snow = atm.weather_snow
+			w_snow_depth = atm.weather_snow_depth
+			w_wet = atm.weather_wetness
 	var eff_precip := clampf(maxf(w_rain, w_snow * 0.85), 0.0, 1.0)
 	var eff_traction := clampf(maxf(w_wet, w_snow_depth * 0.95), 0.0, 1.0)
 	# Step CrowdManager first so live crosswalk pedestrian positions feed TrafficManager yielding on the same tick
@@ -168,14 +210,14 @@ func _process(delta: float) -> void:
 		traffic_manager.step(delta, viewer_pos, nf, tod_h, eff_precip, eff_traction)
 
 	_poll_pending_bp_tasks()
-	_step_pending_floor_builds(2)
+	_step_pending_floor_builds(1)
 
 	_stream_timer += delta
 	if _stream_timer < 0.16:
 		return
 	_stream_timer = 0.0
-	if viewer_node != null:
-		_update_chunk_visibility(viewer_node.global_position, false)
+	if viewer_node != null and is_instance_valid(viewer_node):
+		_update_chunk_visibility(viewer_pos, false)
 		if interior_stream_enabled:
 			var activated_now := _update_interior_streaming_count(viewer_node.global_position, 1, false)
 			if activated_now == 0:
@@ -232,9 +274,11 @@ static func generate_plan_only(cfg: CityConfig) -> CityPlan:
 
 
 func rebuild_scene_from_plan(p_plan: CityPlan) -> void:
+	_build_epoch += 1
 	if _world_container != null:
-		_world_container.queue_free()
-		remove_child(_world_container)
+		if _world_container.get_parent() != null:
+			remove_child(_world_container)
+		_world_container.free()
 		_world_container = null
 
 	_flush_pending_bp_tasks()
@@ -249,7 +293,7 @@ func rebuild_scene_from_plan(p_plan: CityPlan) -> void:
 	_building_grid.clear()
 	interior_blueprints.clear()
 	_active_interiors.clear()
-	_clear_interior_cache(false)
+	_clear_interior_cache(true)
 	_opened_door_ids.clear()
 	streetlight_heads.clear()
 	traffic_manager = null
@@ -295,17 +339,20 @@ func rebuild_scene_from_plan(p_plan: CityPlan) -> void:
 	var skirt := TerrainBuilder.build_horizon_skirt(p_plan.terrain, mats)
 	_world_container.add_child(skirt)
 
-	# Connected Road & Bridge Network (chunk-split for frustum culling + Decal Layer 2)
-	var road_root := RoadBuilder.build_roads(p_plan.road_graph, p_plan.terrain, mats, p_plan.config.chunk_size)
+	# Connected Road & Bridge Network (chunk-parented for distance culling + global RoadCollision)
+	var road_root := RoadBuilder.build_roads(p_plan.road_graph, p_plan.terrain, mats, p_plan.config.chunk_size, chunk_roots)
 	_world_container.add_child(road_root)
 
 	# Terrain-conforming Park Walkways, Plazas & Creekside Greenways
 	ParkWalkwayBuilder.build_walkways(p_plan.park_walkways, p_plan.terrain, p_plan.config, chunk_roots, mats)
 
-	# Buildings placed inside their authoritative chunk container + 64m spatial hash for O(1) interior streaming
+	# Buildings placed inside their authoritative chunk container + per-chunk shared-surface batching
+	var bld_batches: Dictionary = {}
 	for bp in p_plan.blueprints:
 		var chunk_node: Node3D = chunk_roots.get(bp.chunk_coord, _world_container)
-		var b_res := BuildingBuilder.build_building(bp, mats)
+		if not bld_batches.has(bp.chunk_coord):
+			bld_batches[bp.chunk_coord] = BuildingBuilder.create_chunk_batch()
+		var b_res := BuildingBuilder.build_building(bp, mats, bld_batches[bp.chunk_coord], true)
 		var b_node: Node3D = b_res["node"]
 		var door: InteractiveDoor = b_res["door"]
 		chunk_node.add_child(b_node)
@@ -315,8 +362,13 @@ func rebuild_scene_from_plan(p_plan: CityPlan) -> void:
 			_chunk_has_tall[bp.chunk_coord] = true
 		_register_door(door)
 
+	for cc_b in bld_batches.keys():
+		var chunk_node_b: Node3D = chunk_roots.get(cc_b, _world_container)
+		BuildingBuilder.commit_chunk_batch(chunk_node_b, bld_batches[cc_b])
+
 	# Street props (batched per chunk) & chunked MultiMesh botanical tree/flora LODs placed inside their chunk container
 	var tree_buckets: Dictionary = {}
+	var tree_col_bodies: Dictionary = {}
 	var flora_buckets: Dictionary = {}
 	var prop_batches: Dictionary = {}
 	for prop in p_plan.props:
@@ -324,10 +376,17 @@ func rebuild_scene_from_plan(p_plan: CityPlan) -> void:
 		var chunk_node: Node3D = chunk_roots.get(cc, _world_container)
 		var ptype: String = prop.get("type", "")
 		if ptype == "street_tree" or ptype == "park_tree":
-			var col_node := PropBuilder.build_tree_collider(prop)
-			chunk_node.add_child(col_node)
+			var t_body: StaticBody3D
+			if tree_col_bodies.has(cc):
+				t_body = tree_col_bodies[cc]
+			else:
+				t_body = StaticBody3D.new()
+				t_body.name = "TreeCollider_Chunk"
+				chunk_node.add_child(t_body)
+				tree_col_bodies[cc] = t_body
+			PropBuilder.append_tree_collider_to_body(t_body, prop)
 			var sp: String = prop.get("species", "cedar_elm")
-			var var_idx: int = int(prop.get("variant", 0))
+			var var_idx: int = posmod(cc.x * 5 + cc.y * 11 + sp.length(), TreeGenerator.VARIANT_COUNT)
 			var scale_v: float = float(prop.get("scale", 1.0))
 			var pos: Vector3 = prop.get("pos", Vector3.ZERO)
 			var yaw: float = float(prop.get("yaw", 0.0))
@@ -338,20 +397,19 @@ func rebuild_scene_from_plan(p_plan: CityPlan) -> void:
 				PropBuilder.emit_street_tree_bed(pos, bed_yaw, scale_v, prop_batches[cc], mats)
 			var xform := Transform3D(Basis(Vector3.UP, yaw).scaled(Vector3.ONE * scale_v), pos)
 			var c_map: Dictionary = tree_buckets.get(cc, {})
-			var bucket_key := "%s_%d" % [sp, var_idx]
-			var list: Array = c_map.get(bucket_key, [])
+			var list: Array = c_map.get(sp, [])
 			list.append({"transform": xform, "species": sp, "variant": var_idx})
-			c_map[bucket_key] = list
+			c_map[sp] = list
 			tree_buckets[cc] = c_map
 		elif ptype == "bush" or ptype == "flower_patch":
 			var sp_f: String = prop.get("species", "boxwood" if ptype == "bush" else "bluebonnet")
-			var var_f: int = int(prop.get("variant", 0))
+			var var_f: int = posmod(cc.x * 3 + cc.y * 7 + sp_f.length(), FloraGenerator.VARIANT_COUNT)
 			var scale_f: float = float(prop.get("scale", 1.0))
 			var pos_f: Vector3 = prop.get("pos", Vector3.ZERO)
 			var yaw_f: float = float(prop.get("yaw", 0.0))
 			var xf_f := Transform3D(Basis(Vector3.UP, yaw_f).scaled(Vector3.ONE * scale_f), pos_f)
 			var f_map: Dictionary = flora_buckets.get(cc, {})
-			var f_key := "%s_%s_%d" % [ptype, sp_f, var_f]
+			var f_key := "%s_%s" % [ptype, sp_f]
 			var flist: Array = f_map.get(f_key, [])
 			flist.append({"transform": xf_f, "kind": ptype, "species": sp_f, "variant": var_f})
 			f_map[f_key] = flist
@@ -360,22 +418,27 @@ func rebuild_scene_from_plan(p_plan: CityPlan) -> void:
 			if not prop_batches.has(cc):
 				prop_batches[cc] = PropBuilder.create_chunk_batch()
 			var prop_node := PropBuilder.build_prop(prop, mats, prop_batches[cc])
-			chunk_node.add_child(prop_node)
+			if prop_node != null:
+				if prop_node is VisualInstance3D or prop_node.get_child_count() > 0:
+					chunk_node.add_child(prop_node)
+				else:
+					prop_node.free()
 			if ptype == "planter_box":
 				var pos_pb: Vector3 = prop.get("pos", Vector3.ZERO)
 				var yaw_pb: float = float(prop.get("yaw", 0.0))
-				var var_pb := posmod(int(round(pos_pb.x + pos_pb.z)), FloraGenerator.VARIANT_COUNT)
 				var sp_pb := String(FloraGenerator.BUSH_SPECIES[posmod(int(round(pos_pb.x)), 2)])
+				var var_pb := posmod(cc.x * 3 + cc.y * 7 + sp_pb.length(), FloraGenerator.VARIANT_COUNT)
 				var xf_pb := Transform3D(Basis(Vector3.UP, yaw_pb).scaled(Vector3.ONE * 0.64), pos_pb + Vector3(0.0, 0.58, 0.0))
 				var f_map_pb: Dictionary = flora_buckets.get(cc, {})
-				var fk_pb := "bush_%s_%d" % [sp_pb, var_pb]
+				var fk_pb := "bush_%s" % sp_pb
 				var fl_pb: Array = f_map_pb.get(fk_pb, [])
 				fl_pb.append({"transform": xf_pb, "kind": "bush", "species": sp_pb, "variant": var_pb})
 				f_map_pb[fk_pb] = fl_pb
 				var fl_sp := String(FloraGenerator.FLOWER_SPECIES[posmod(int(round(pos_pb.z)), FloraGenerator.FLOWER_SPECIES.size())])
-				var fk_fl := "flower_patch_%s_%d" % [fl_sp, var_pb]
+				var var_fl := posmod(cc.x * 3 + cc.y * 7 + fl_sp.length(), FloraGenerator.VARIANT_COUNT)
+				var fk_fl := "flower_patch_%s" % fl_sp
 				var fl_fl: Array = f_map_pb.get(fk_fl, [])
-				fl_fl.append({"transform": Transform3D(Basis(Vector3.UP, yaw_pb + 0.7).scaled(Vector3.ONE * 0.72), pos_pb + Vector3(0.16, 0.60, 0.14)), "kind": "flower_patch", "species": fl_sp, "variant": var_pb})
+				fl_fl.append({"transform": Transform3D(Basis(Vector3.UP, yaw_pb + 0.7).scaled(Vector3.ONE * 0.72), pos_pb + Vector3(0.16, 0.60, 0.14)), "kind": "flower_patch", "species": fl_sp, "variant": var_fl})
 				f_map_pb[fk_fl] = fl_fl
 				flora_buckets[cc] = f_map_pb
 			elif ptype == "streetlight":
@@ -467,7 +530,7 @@ func ensure_interior_active(building_id: String, immediate: bool = true) -> Inte
 				interior_blueprints[building_id] = ib
 			_pending_bp_tasks.erase(building_id)
 		if ib == null:
-			if not immediate and bp.floors > 3:
+			if not immediate:
 				_queue_async_blueprint_prewarm(building_id, bp)
 				return null
 			ib = InteriorGenerator.generate(bp, config.world_seed)
@@ -494,7 +557,7 @@ func ensure_interior_active(building_id: String, immediate: bool = true) -> Inte
 	else:
 		var wall_mat: Material = b_node.get_meta("wall_mat", mats.get_wall_material(bp.wall_color, bp.style))
 		var trim_mat: Material = b_node.get_meta("trim_mat", mats.dark_metal_mat)
-		var init_floors := total_floors if (immediate or total_floors <= 3) else 2
+		var init_floors := total_floors if immediate else 1
 		var built := InteriorBuilder.begin_interior_shell(bp, ib, wall_mat, trim_mat, mats, enable_interior_probes, init_floors)
 		group = built["node"]
 		idoors = built["doors"]

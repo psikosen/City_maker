@@ -6,6 +6,8 @@ extends RefCounted
 
 static var _tree_canopy_mesh: ArrayMesh = null
 static var _decal_fallback_cache: Dictionary = {}
+static var _combined_tree_lod_cache: Dictionary = {}
+static var _combined_flora_mesh_cache: Dictionary = {}
 
 static func create_chunk_batch() -> Dictionary:
 	return {
@@ -231,6 +233,31 @@ static func _apply_prop_lod_culling(root: Node3D, ptype: String) -> void:
 					gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 
+static func clear_static_caches() -> void:
+	_tree_canopy_mesh = null
+	_decal_fallback_cache.clear()
+	_combined_tree_lod_cache.clear()
+	_combined_flora_mesh_cache.clear()
+
+
+static func append_tree_collider_to_body(tree_body: StaticBody3D, prop: Dictionary) -> void:
+	var pos: Vector3 = prop.get("pos", Vector3.ZERO)
+	var scale_v: float = float(prop.get("scale", 1.0))
+	var species: String = prop.get("species", "cedar_elm")
+	var variant: int = int(prop.get("variant", 0))
+	var bundle := TreeGenerator.get_species_bundle(species, variant)
+	var trunk_r: float = float(bundle["trunk_radius"]) * scale_v
+	var trunk_h: float = float(bundle["trunk_height"]) * scale_v
+
+	var cs := CollisionShape3D.new()
+	var cyl := CylinderShape3D.new()
+	cyl.radius = maxf(0.14, trunk_r * 1.15)
+	cyl.height = maxf(1.8, trunk_h + 0.3)
+	cs.shape = cyl
+	cs.position = pos + Vector3(0.0, cyl.height * 0.5, 0.0)
+	tree_body.add_child(cs)
+
+
 static func build_tree_collider(prop: Dictionary) -> Node3D:
 	var pos: Vector3 = prop.get("pos", Vector3.ZERO)
 	var yaw: float = float(prop.get("yaw", 0.0))
@@ -291,6 +318,46 @@ static func emit_street_tree_bed(pos: Vector3, yaw: float, scale_v: float, chunk
 	_emit_batch_box(iron_st, xf * Vector3(rim_x, 0.052, 0.0), xf.basis, Vector3(0.04, 0.032, inner_z))
 
 
+static func _append_mesh_surfaces(dst: ArrayMesh, src: ArrayMesh, mat: Material) -> void:
+	if src == null or mat == null:
+		return
+	for s in range(src.get_surface_count()):
+		var arr := src.surface_get_arrays(s)
+		if arr.is_empty():
+			continue
+		var idx := dst.get_surface_count()
+		dst.add_surface_from_arrays(src.surface_get_primitive_type(s), arr)
+		dst.surface_set_material(idx, mat)
+
+
+static func _get_combined_flora_mesh(kind: String, sp: String, var_idx: int, mats: MaterialLibrary) -> ArrayMesh:
+	var ckey := "%s_%s_%d" % [kind, sp, var_idx]
+	if _combined_flora_mesh_cache.has(ckey):
+		return _combined_flora_mesh_cache[ckey]
+	var bundle := FloraGenerator.get_flora_bundle(kind, sp, var_idx)
+	var combined := ArrayMesh.new()
+	_append_mesh_surfaces(combined, bundle.get("bark_mesh", null) as ArrayMesh, mats.bark_mat)
+	_append_mesh_surfaces(combined, bundle.get("foliage_mesh", null) as ArrayMesh, mats.foliage_mat)
+	_append_mesh_surfaces(combined, bundle.get("reed_mesh", null) as ArrayMesh, _mat_or(mats, "reed_mat", mats.foliage_mat))
+	_append_mesh_surfaces(combined, bundle.get("blossom_mesh", null) as ArrayMesh, mats.flora_blossom_mat)
+	_combined_flora_mesh_cache[ckey] = combined
+	return combined
+
+
+static func _get_combined_tree_lod_mesh(sp: String, var_idx: int, lod_idx: int, mats: MaterialLibrary) -> ArrayMesh:
+	var ckey := "%s_%d_%d" % [sp, var_idx, lod_idx]
+	if _combined_tree_lod_cache.has(ckey):
+		return _combined_tree_lod_cache[ckey]
+	var bundle := TreeGenerator.get_species_bundle(sp, var_idx)
+	var bark_lods: Array = bundle["bark_lods"]
+	var foliage_lods: Array = bundle["foliage_lods"]
+	var combined := ArrayMesh.new()
+	_append_mesh_surfaces(combined, bark_lods[lod_idx] as ArrayMesh, mats.bark_mat)
+	_append_mesh_surfaces(combined, foliage_lods[lod_idx] as ArrayMesh, mats.foliage_mat)
+	_combined_tree_lod_cache[ckey] = combined
+	return combined
+
+
 static func build_chunk_flora_multimeshes(chunk_node: Node3D, buckets: Dictionary, mats: MaterialLibrary) -> void:
 	for bucket_key in buckets.keys():
 		var items: Array = buckets[bucket_key]
@@ -300,22 +367,11 @@ static func build_chunk_flora_multimeshes(chunk_node: Node3D, buckets: Dictionar
 		var kind: String = first["kind"]
 		var sp: String = first["species"]
 		var var_idx: int = int(first["variant"])
-		var bundle := FloraGenerator.get_flora_bundle(kind, sp, var_idx)
 		var is_bush := (kind == "bush")
 		var is_reed := (sp == "cattail_reed" or kind == "reed")
 		var r_cfg := [0.0, 0.0, 140.0 if is_reed else (118.0 if is_bush else 82.0), 14.0 if (is_reed or is_bush) else 10.0, GeometryInstance3D.SHADOW_CASTING_SETTING_OFF]
-		var bark_m: ArrayMesh = bundle.get("bark_mesh", null)
-		if bark_m != null:
-			_spawn_tree_mm(chunk_node, "FloraBark_%s" % bucket_key, bark_m, mats.bark_mat, items, r_cfg)
-		var fol_m: ArrayMesh = bundle.get("foliage_mesh", null)
-		if fol_m != null:
-			_spawn_tree_mm(chunk_node, "FloraLeaves_%s" % bucket_key, fol_m, mats.foliage_mat, items, r_cfg)
-		var reed_m: ArrayMesh = bundle.get("reed_mesh", null)
-		if reed_m != null:
-			_spawn_tree_mm(chunk_node, "FloraReed_%s" % bucket_key, reed_m, _mat_or(mats, "reed_mat", mats.foliage_mat), items, r_cfg)
-		var blos_m: ArrayMesh = bundle.get("blossom_mesh", null)
-		if blos_m != null:
-			_spawn_tree_mm(chunk_node, "FloraBlossom_%s" % bucket_key, blos_m, mats.flora_blossom_mat, items, r_cfg)
+		var combined_m := _get_combined_flora_mesh(kind, sp, var_idx, mats)
+		_spawn_tree_mm(chunk_node, "Flora_%s" % bucket_key, combined_m, null, items, r_cfg)
 
 
 static func _get_batch_st_from_map(tier_map: Dictionary, mat: Material) -> SurfaceTool:
@@ -340,25 +396,15 @@ static func build_chunk_tree_multimeshes(chunk_node: Node3D, buckets: Dictionary
 		var first_item: Dictionary = items[0]
 		var sp: String = first_item["species"]
 		var var_idx: int = int(first_item["variant"])
-		var bundle := TreeGenerator.get_species_bundle(sp, var_idx)
-		var bark_lods: Array = bundle["bark_lods"]
-		var foliage_lods: Array = bundle["foliage_lods"]
 
 		for lod_idx in range(3):
 			var r_cfg: Array = LOD_RANGES[lod_idx]
+			var combined_lod := _get_combined_tree_lod_mesh(sp, var_idx, lod_idx, mats)
 			_spawn_tree_mm(
 				chunk_node,
-				"TreesBark_%s_LOD%d" % [bucket_key, lod_idx],
-				bark_lods[lod_idx],
-				mats.bark_mat,
-				items,
-				r_cfg
-			)
-			_spawn_tree_mm(
-				chunk_node,
-				"TreesFoliage_%s_LOD%d" % [bucket_key, lod_idx],
-				foliage_lods[lod_idx],
-				mats.foliage_mat,
+				"Trees_%s_LOD%d" % [bucket_key, lod_idx],
+				combined_lod,
+				null,
 				items,
 				r_cfg
 			)

@@ -587,3 +587,22 @@ static func _build_decal_texture_pair(kind: String) -> Dictionary:
 		"albedo": ImageTexture.create_from_image(alb_img),
 		"orm": ImageTexture.create_from_image(orm_img),
 	}
+
+
+func dispose() -> void:
+	_wall_cache.clear()
+	_accent_cache.clear()
+	_decal_cache.clear()
+	_emissive_accents.clear()
+	_car_mats.clear()
+	_shader_cache.clear()
+	_leaf_tex = null
+	foliage_mat = null
+	bark_mat = null
+	grass_mat = null
+	flora_blossom_mat = null
+	reed_mat = null
+	terrain_mat = null
+	water_mat = null
+	ocean_water_mat = null
+	fountain_water_mat = null

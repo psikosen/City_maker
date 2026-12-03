@@ -38,17 +38,19 @@ float noise2d(vec2 p) {
 	);
 }
 
-// Worley-like cellular web for crisp riverbed light caustics
+// Fast 2x2 nearest-quadrant Worley cellular web for crisp riverbed light caustics
 float caustic_web(vec2 p) {
 	vec2 i = floor(p);
 	vec2 f = fract(p);
-	float min_d1 = 1.6;
-	float min_d2 = 1.6;
-	for (int y = -1; y <= 1; y++) {
-		for (int x = -1; x <= 1; x++) {
-			vec2 g = vec2(float(x), float(y));
+	int ox0 = (f.x < 0.5) ? -1 : 0;
+	int oy0 = (f.y < 0.5) ? -1 : 0;
+	float min_d1 = 2.0;
+	float min_d2 = 2.0;
+	for (int dy = 0; dy <= 1; dy++) {
+		for (int dx = 0; dx <= 1; dx++) {
+			vec2 g = vec2(float(ox0 + dx), float(oy0 + dy));
 			float h = hash21(i + g);
-			vec2 o = vec2(fract(h * 13.7), fract(h * 37.3));
+			vec2 o = vec2(fract(h * 13.7), fract(h * 37.3)) * 0.82 + 0.09;
 			vec2 d = g + o - f;
 			float dist = dot(d, d);
 			if (dist < min_d1) {

@@ -891,6 +891,7 @@ func _test_atmosphere_and_weather(cw: CityWorld, plan: CityPlan, player: PlayerC
 	atm.set_weather("thunderstorm", true)
 	atm.trigger_lightning(1.0)
 	_assert_true(atm.weather_lightning >= 0.90, "Lightning trigger failed to spike weather_lightning")
+	_assert_true(atm._lightning_mi != null and atm._lightning_mi.visible and atm._lightning_omni != null and atm._lightning_omni.visible and atm._lightning_omni.light_energy > 10.0, "3D forked lightning mesh & strike OmniLight3D failed to activate on trigger_lightning")
 	atm.step_simulation(0.35)
 	_assert_true(atm.weather_lightning < 0.25, "Lightning flash failed rapid decay (%.2f)" % atm.weather_lightning)
 

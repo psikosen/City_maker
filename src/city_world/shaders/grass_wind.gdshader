@@ -44,11 +44,12 @@ void vertex() {
 	vec2 w_dir = length(wind_vector) > 0.001 ? wind_vector / length(wind_vector) : vec2(0.86, 0.51);
 	float gust = noise2d(world_origin.xz * 0.09 + wind_vector * (TIME * 0.45));
 	float micro_sway = sin(TIME * (2.9 + w_mag * 0.7) + world_origin.x * 1.1 + world_origin.z * 0.9) * 0.32;
-	float bend = v_height * v_height * wind_strength * w_mag * (0.4 + gust * 1.35 + micro_sway);
+	float snow_damp = 1.0 - weather_snow_depth * 0.68;
+	float bend = v_height * v_height * wind_strength * w_mag * (0.4 + gust * 1.35 + micro_sway) * snow_damp;
 
 	VERTEX.x += bend * w_dir.x;
 	VERTEX.z += bend * w_dir.y;
-	VERTEX.y -= abs(bend) * 0.18;
+	VERTEX.y = VERTEX.y * mix(1.0, 0.48, weather_snow_depth) - abs(bend) * 0.18 + weather_snow_depth * 0.12 * (1.0 - weather_slush * 0.35);
 	v_up_view = normalize((VIEW_MATRIX * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
 }
 
@@ -62,8 +63,8 @@ void fragment() {
 	col *= mix(0.90, 1.12, v_seed);
 	col *= mix(1.0, 0.82, weather_wetness);
 
-	float snow_cov = clamp(weather_snow_depth * mix(0.65, 1.35, v_height) * (1.0 - weather_slush * 0.45), 0.0, 0.94);
-	col = mix(col, vec3(0.88, 0.92, 0.97), snow_cov);
+	float snow_cov = clamp(weather_snow_depth * mix(0.88, 1.55, v_height) * (1.0 - weather_slush * 0.40), 0.0, 0.97);
+	col = mix(col, mix(vec3(0.87, 0.92, 0.98), vec3(0.58, 0.62, 0.68), weather_slush * 0.55), snow_cov);
 
 	ALBEDO = col;
 	ROUGHNESS = mix(mix(0.84, 0.28, weather_wetness), 0.78, snow_cov);

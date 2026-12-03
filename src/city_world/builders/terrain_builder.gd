@@ -8,6 +8,11 @@ static var _grass_tuft_mesh: ArrayMesh = null
 static var _cached_index_map: Dictionary = {}
 
 
+static func clear_static_caches() -> void:
+	_grass_tuft_mesh = null
+	_cached_index_map.clear()
+
+
 static func _get_chunk_indices(verts_per_side: int) -> PackedInt32Array:
 	if _cached_index_map.has(verts_per_side):
 		return _cached_index_map[verts_per_side]
@@ -79,6 +84,8 @@ static func build_terrain_chunk(
 	var c_silt := Color(0.29, 0.26, 0.21)
 	var c_ridge := Color(0.32, 0.38, 0.20)
 	var c_rock := Color(0.38, 0.35, 0.31)
+	var c_sand := Color(0.84, 0.77, 0.61)
+	var chunk_has_sand := terrain.beach_enabled and (float(start_iz + verts_per_side) * step > terrain.beach_shore_z - 125.0)
 
 	for lz in range(verts_per_side):
 		var gz := start_iz + lz
@@ -114,9 +121,9 @@ static func build_terrain_chunk(
 				col_v = col_v.lerp(c_ridge, clampf((h - 9.5) / 6.0, 0.0, 0.8))
 			if slope > 0.16:
 				col_v = col_v.lerp(c_rock, clampf((slope - 0.16) / 0.35, 0.0, 0.85))
-			var sand_f := terrain.get_beach_sand_factor(wx, wz)
+			var sand_f := terrain.get_beach_sand_factor(wx, wz) if chunk_has_sand else 0.0
 			if sand_f > 0.01:
-				col_v = col_v.lerp(Color(0.84, 0.77, 0.61), sand_f)
+				col_v = col_v.lerp(c_sand, sand_f)
 			colors[idx] = Color(col_v.r, col_v.g, col_v.b, sand_f)
 
 	var arrays := []

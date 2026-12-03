@@ -53,13 +53,15 @@ float fbm2(vec2 p) {
 float caustic_web(vec2 p) {
 	vec2 i = floor(p);
 	vec2 f = fract(p);
-	float d1 = 1.6;
-	float d2 = 1.6;
-	for (int y = -1; y <= 1; y++) {
-		for (int x = -1; x <= 1; x++) {
-			vec2 g = vec2(float(x), float(y));
+	int ox0 = (f.x < 0.5) ? -1 : 0;
+	int oy0 = (f.y < 0.5) ? -1 : 0;
+	float d1 = 2.0;
+	float d2 = 2.0;
+	for (int dy = 0; dy <= 1; dy++) {
+		for (int dx = 0; dx <= 1; dx++) {
+			vec2 g = vec2(float(ox0 + dx), float(oy0 + dy));
 			float h = hash21(i + g);
-			vec2 o = vec2(fract(h * 13.7), fract(h * 37.3));
+			vec2 o = vec2(fract(h * 13.7), fract(h * 37.3)) * 0.82 + 0.09;
 			vec2 d = g + o - f;
 			float dist = dot(d, d);
 			if (dist < d1) {
@@ -251,9 +253,10 @@ void fragment() {
 		) * 1.45;
 		vec2 c_uv = bed_world.xz * 0.44 + c_warp + vec2(0.06, -0.28) * TIME;
 		vec2 c_uv2 = mat2(vec2(0.8, -0.6), vec2(0.6, 0.8)) * (bed_world.xz * 0.72 - c_warp * 0.75) + vec2(-0.12, -0.22) * TIME;
-		float cr = caustic_web(c_uv + vec2(0.022, 0.014)) * 0.65 + caustic_web(c_uv2 + vec2(0.015, 0.010)) * 0.35;
-		float cg = caustic_web(c_uv) * 0.65 + caustic_web(c_uv2) * 0.35;
-		float cb = caustic_web(c_uv - vec2(0.022, 0.014)) * 0.65 + caustic_web(c_uv2 - vec2(0.015, 0.010)) * 0.35;
+		float c2_shared = caustic_web(c_uv2) * 0.35;
+		float cr = caustic_web(c_uv + vec2(0.022, 0.014)) * 0.65 + c2_shared;
+		float cg = caustic_web(c_uv) * 0.65 + c2_shared;
+		float cb = caustic_web(c_uv - vec2(0.022, 0.014)) * 0.65 + c2_shared;
 		vec3 caust_rgb = pow(clamp(vec3(cr, cg, cb), 0.0, 1.0), vec3(1.5));
 		bed_screen = bed_screen * (1.0 + caust_rgb * caustic_atten * 0.48) + caust_rgb * vec3(0.05, 0.11, 0.12) * caustic_atten;
 	}

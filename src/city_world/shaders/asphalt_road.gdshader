@@ -43,7 +43,17 @@ vec2 rain_ripple_grad(vec2 p, float t) {
 }
 
 void vertex() {
-	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec3 wn = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+	if (weather_snow_depth > 0.01 && wn.y > 0.65) {
+		float wear_v = smoothstep(0.42, 0.80, noise2d(wp.xz * 0.25 + 11.3));
+		float bank_n = noise2d(wp.xz * 0.14) * 0.6 + noise2d(wp.xz * 0.42) * 0.4;
+		// Raise 3D snowbanks along unplowed shoulders/medians while keeping wheel ruts depressed
+		float bank_h = (1.0 - wear_v * 0.88) * mix(0.55, 1.18, bank_n) * weather_snow_depth * 0.095 * (1.0 - weather_slush * 0.45);
+		VERTEX.y += bank_h;
+		wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	}
+	v_world_pos = wp;
 }
 
 void fragment() {
@@ -90,22 +100,22 @@ void fragment() {
 		NORMAL = normalize(NORMAL + (VIEW_MATRIX * vec4(world_bump, 0.0)).xyz);
 	}
 
-	// Snow piling along shoulders & quiet patches while tire-worn wheel tracks stay slushy & dark!
+	// Snow piling along shoulders & quiet patches while tire-worn wheel tracks carve dark slushy ruts!
 	float snow_cov = 0.0;
 	if (weather_snow_depth > 0.01) {
 		float drift_n = patch_n * 0.55 + damp_noise * 0.45;
 		// Tire tracks carve distinct dark wet slush ruts through snow-covered asphalt
-		float rut_clear = wear * (0.96 + weather_slush * 0.42);
-		float raw_snow = weather_snow_depth * 1.18 - rut_clear - (1.0 - drift_n) * 0.34;
-		snow_cov = clamp(smoothstep(0.06, 0.52, raw_snow), 0.0, 1.0);
-		vec3 fresh_snow = mix(vec3(0.84, 0.89, 0.95), vec3(0.95, 0.97, 0.99), grit_mid);
+		float rut_clear = wear * (0.82 + weather_slush * 0.42);
+		float raw_snow = weather_snow_depth * 1.42 - rut_clear - (1.0 - drift_n) * 0.22;
+		snow_cov = clamp(smoothstep(0.04, 0.42, raw_snow), 0.0, 1.0);
+		vec3 fresh_snow = mix(vec3(0.84, 0.89, 0.96), vec3(0.96, 0.98, 1.00), grit_mid);
 		vec3 road_slush = vec3(0.24, 0.27, 0.31);
 		vec3 s_col = mix(fresh_snow, road_slush, clamp(weather_slush * 0.72 + wear * 0.48, 0.0, 0.90));
-		float snow_glint = smoothstep(0.89, 0.99, hash21(floor(xz * 22.0))) * grit_fade * (1.0 - weather_slush);
-		s_col += vec3(0.24, 0.27, 0.32) * snow_glint;
+		float snow_glint = smoothstep(0.88, 0.992, hash21(floor(xz * 24.0))) * grit_fade * (1.0 - weather_slush);
+		s_col += vec3(0.26, 0.30, 0.35) * snow_glint;
 		col = mix(col, s_col, snow_cov);
-		// Also darken wet salted tire ruts exposed beneath the snow
-		col *= mix(1.0, 0.62, wear * clamp(weather_snow_depth * 0.9, 0.0, 1.0) * (1.0 - snow_cov));
+		// Darken wet salted tire ruts exposed beneath the snow
+		col *= mix(1.0, 0.58, wear * clamp(weather_snow_depth * 0.95, 0.0, 1.0) * (1.0 - snow_cov));
 	}
 
 	float dry_rough = mix(0.93, 0.58, wear * 0.65 + crack * 0.25);

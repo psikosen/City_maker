@@ -11,9 +11,11 @@ global uniform float weather_wetness;
 global uniform float weather_puddles;
 global uniform float weather_snow_depth;
 global uniform float weather_slush;
+global uniform vec2 wind_vector;
 
 varying vec3 v_world_pos;
 varying vec3 v_world_normal;
+varying float v_snow_lift;
 
 float hash21(vec2 p) {
 	p = fract(p * vec2(127.1, 311.7));
@@ -33,8 +35,23 @@ float noise2d(vec2 p) {
 }
 
 void vertex() {
-	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	v_world_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+	vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec3 wn = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+	float lift = 0.0;
+	if (weather_snow_depth > 0.01 && wn.y > 0.55) {
+		float up_m = smoothstep(0.55, 0.90, wn.y);
+		vec2 w_dir = length(wind_vector) > 0.01 ? normalize(wind_vector) : vec2(0.82, 0.57);
+		float sastrugi = sin(dot(wp.xz, w_dir) * 0.55 + noise2d(wp.xz * 0.18) * 3.2) * 0.5 + 0.5;
+		float drift = noise2d(wp.xz * 0.11) * 0.65 + sastrugi * 0.35;
+		// Unshoveled elevated flat roofs & parapets hold deeper snow cushions than walked sidewalks
+		float roof_boost = mix(0.095, 0.165, smoothstep(5.5, 9.5, wp.y));
+		lift = weather_snow_depth * up_m * mix(0.62, 1.24, drift) * roof_boost * (1.0 - weather_slush * 0.42);
+		VERTEX += NORMAL * lift;
+		wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	}
+	v_snow_lift = lift;
+	v_world_pos = wp;
+	v_world_normal = wn;
 }
 
 void fragment() {
@@ -111,21 +128,33 @@ void fragment() {
 		vec2 rdir = dist > 0.001 ? (pf / dist) : vec2(0.0);
 		world_bump += vec3(rdir.x, 0.0, rdir.y) * ring * puddle * weather_rain * r_fade * 0.28;
 	}
-	NORMAL = normalize(NORMAL + (VIEW_MATRIX * vec4(world_bump, 0.0)).xyz);
-
-	// Snow piling on upward-facing sidewalks, plazas, bridges & flat roofs (with slushy melt transition)
+	// Snow piling on upward-facing sidewalks, plazas, bridges, sills & flat roofs (with sastrugi & slush transition)
 	float snow_cov = 0.0;
-	if (weather_snow_depth > 0.01 && top_mask > 0.15) {
-		float drift_n = macro * 0.60 + pud_noise * 0.40;
-		float raw_s = weather_snow_depth * 1.44 * top_mask - (1.0 - drift_n) * 0.34;
-		snow_cov = clamp(smoothstep(0.04, 0.44, raw_s), 0.0, 1.0);
-		vec3 fresh_snow = mix(vec3(0.85, 0.90, 0.96), vec3(0.96, 0.98, 1.00), speck);
-		vec3 slush_col = vec3(0.54, 0.58, 0.64);
+	vec3 snow_bump = vec3(0.0);
+	if (weather_snow_depth > 0.01 && top_mask > 0.12) {
+		vec2 w_dir = length(wind_vector) > 0.01 ? normalize(wind_vector) : vec2(0.82, 0.57);
+		float wind_wave = sin(dot(v_world_pos.xz, w_dir) * 0.68 + macro * 4.2) * 0.5 + 0.5;
+		float drift_n = macro * 0.45 + pud_noise * 0.30 + wind_wave * 0.25;
+		float roof_bonus = smoothstep(5.5, 9.5, v_world_pos.y) * 0.18;
+		float raw_s = (weather_snow_depth * 1.68 + roof_bonus) * top_mask - (1.0 - drift_n) * 0.21;
+		snow_cov = clamp(smoothstep(0.03, 0.36, raw_s), 0.0, 1.0);
+		vec3 fresh_snow = mix(vec3(0.84, 0.90, 0.97), vec3(0.97, 0.985, 1.00), wind_wave * 0.55 + speck * 0.45);
+		vec3 slush_col = vec3(0.52, 0.57, 0.63);
 		vec3 s_col = mix(fresh_snow, slush_col, weather_slush * 0.68);
-		float s_glint = smoothstep(0.90, 0.995, hash21(floor(v_world_pos.xz * 22.0))) * dry_fade * (1.0 - weather_slush);
-		s_col += vec3(0.24, 0.27, 0.32) * s_glint;
+		float s_glint = smoothstep(0.88, 0.994, hash21(floor(v_world_pos.xz * 24.0))) * dry_fade * (1.0 - weather_slush);
+		s_col += vec3(0.28, 0.32, 0.38) * s_glint;
+		// Soften buried concrete slab joints underneath thick snow
+		col = mix(col, base_color * (1.0 + slab_var), snow_cov * 0.85);
 		col = mix(col, s_col, snow_cov);
+		if (dry_fade > 0.01) {
+			float s_eps = 0.14;
+			float sw_x = sin(dot(v_world_pos.xz + vec2(s_eps, 0.0), w_dir) * 0.68 + noise2d((v_world_pos.xz + vec2(s_eps, 0.0)) * 0.42) * 4.2) * 0.5 + 0.5;
+			float sw_z = sin(dot(v_world_pos.xz + vec2(0.0, s_eps), w_dir) * 0.68 + noise2d((v_world_pos.xz + vec2(0.0, s_eps)) * 0.42) * 4.2) * 0.5 + 0.5;
+			snow_bump = vec3(wind_wave - sw_x, 0.0, wind_wave - sw_z) * 0.22 * snow_cov * dry_fade * (1.0 - weather_slush * 0.5);
+		}
 	}
+	world_bump = world_bump * (1.0 - snow_cov * 0.86) + snow_bump;
+	NORMAL = normalize(NORMAL + (VIEW_MATRIX * vec4(world_bump, 0.0)).xyz);
 
 	float base_r = clamp(roughness_base + speck * 0.11 - macro * 0.05 - slab_var * 0.5, 0.4, 0.98);
 	float wet_r = mix(mix(base_r, 0.24, clamp(wet_surf + weather_slush * 0.45, 0.0, 1.0)), 0.025, puddle);

@@ -40,6 +40,10 @@ float aa_interior_mask(float t, float border, float fw) {
 void vertex() {
 	v_local_pos = VERTEX;
 	v_local_normal = NORMAL;
+	if (weather_snow_depth > 0.01 && NORMAL.y > 0.55) {
+		float ledge_lift = smoothstep(0.55, 0.90, NORMAL.y) * weather_snow_depth * 0.095 * (1.0 - weather_slush * 0.40);
+		VERTEX += NORMAL * ledge_lift;
+	}
 }
 
 void fragment() {
@@ -184,12 +188,17 @@ void fragment() {
 
 	float ledge_snow = 0.0;
 	if (weather_snow_depth > 0.01) {
-		float up_ledge = smoothstep(0.48, 0.86, v_local_normal.y);
-		float base_drift = (1.0 - smoothstep(0.0, 0.55, v_local_pos.y)) * 0.35;
-		ledge_snow = clamp((up_ledge + base_drift) * weather_snow_depth * 1.25 * (1.0 - weather_slush * 0.35), 0.0, 0.96);
-		vec3 s_col = mix(vec3(0.88, 0.92, 0.97), vec3(0.60, 0.64, 0.69), weather_slush * 0.60);
+		float up_ledge = smoothstep(0.42, 0.82, v_local_normal.y) * 1.15;
+		// Wavy wind-drifted snowbank piled along the bottom 0.45..0.90m of exterior building walls
+		float drift_h = (0.38 + 0.52 * noise2d(vec2(uv_wall.x * 0.48, 3.7))) * weather_snow_depth;
+		float base_drift = (1.0 - smoothstep(drift_h * 0.45, drift_h, v_local_pos.y)) * 0.88;
+		// Architectural sill/cornice & clapboard recess frost catching wind-blown snow
+		float sill_frost = exp(-floor_band * 18.0) * smoothstep(1.2, 2.8, v_local_pos.y) * smoothstep(0.35, 0.85, sill_wash) * 0.48;
+		float lap_frost = (style_mode == 2) ? (1.0 - smoothstep(0.0, 0.16, fract(uv_wall.y / 0.18))) * smoothstep(0.45, 0.88, fine_streak) * 0.34 : 0.0;
+		ledge_snow = clamp((up_ledge + base_drift + (sill_frost + lap_frost) * weather_snow_depth) * weather_snow_depth * 1.35 * (1.0 - weather_slush * 0.35), 0.0, 0.97);
+		vec3 s_col = mix(vec3(0.87, 0.92, 0.98), vec3(0.58, 0.63, 0.69), weather_slush * 0.60);
 		col = mix(col, s_col, ledge_snow);
-		rough = mix(rough, mix(0.76, 0.26, weather_slush), ledge_snow);
+		rough = mix(rough, mix(0.76, 0.24, weather_slush), ledge_snow);
 		metal *= (1.0 - ledge_snow);
 	}
 
